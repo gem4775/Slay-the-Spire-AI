@@ -1531,26 +1531,57 @@ UPGRADES = {
     }
 }
 
-# Special effects that GameLogic actually simulates. A card is only put in training
-# decks when all of its effects are listed here. Each one is also a card feature in
-# GameLogic.encode_card, so changing this list changes the network input size.
-IMPLEMENTED_SPECIALS = [
-    "exhaust",
-    "ethereal",
-    "strength_gain",
-    "temp_strength",
-    "strength_multiplier",
-    "double_strength",
-    "strength_if_enemy_attacking",
-    "enemy_strength_loss",
-    "start_turn_strength",
-    "strength_on_card_hp_loss",
-    "energy_gain",
-    "start_turn_energy",
-    "self_vulnerable",
-    "if_vulnerable_energy",
-    "if_vulnerable_draw",
-]
+# Status cards that Ironclad cards add to the deck. Kept out of CARD_LIBRARY so they
+# are never offered as deck cards.
+STATUS_LIBRARY = {
+    "Wound": {
+        "type": TYPE_STATUS,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True}
+    },
+
+    "Dazed": {
+        "type": TYPE_STATUS,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True, "ethereal": True}
+    },
+
+    "Burn": {
+        "type": TYPE_STATUS,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True, "end_turn_damage_in_hand": 2}
+    }
+}
 
 SPECIAL_FIELDS = [
     "requires_all_attacks",
@@ -1617,4 +1648,10 @@ SPECIAL_FIELDS = [
     "random_damage_on_block",
     "double_strength",
     "heal_unblocked_damage",
+    "end_turn_damage_in_hand",
 ]
+
+# Special effects that GameLogic simulates. A card is only put in training decks when
+# all of its effects are listed here. Each one is also a card feature in
+# GameLogic.encode_card, so changing this list changes the network input size.
+IMPLEMENTED_SPECIALS = list(SPECIAL_FIELDS)

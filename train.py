@@ -64,6 +64,9 @@ def get_early_deck():
 def deal_opening_hand(deck, hand_size=5):
     """Shuffle the deck and split it into (hand, draw_pile), keeping every card exactly once."""
     shuffled = random.sample(deck, len(deck))
+    # Innate cards always start in hand (sort is stable, so the rest stays shuffled)
+    shuffled.sort(key=lambda c: not GameLogic.upgraded_card(
+        c['name'], int(c.get('upgraded', 0)))['special'].get('innate', False))
     return shuffled[:hand_size], shuffled[hand_size:]
 
 
@@ -261,6 +264,10 @@ def train():
 def _describe_action(action, vector, enemies):
     action_type, card_idx, enemy_idx = GameLogic.decode_action(action, MAX_MONSTERS)
 
+    options = GameLogic.pending_options(vector)
+    if options is not None:
+        return f"Choose {options[card_idx]['name']} for {vector['queue'][0]['effect']} (action {action})"
+
     if action_type == 'end_turn':
         return f"END TURN (action {action})"
     elif action_type == 'single':
@@ -341,8 +348,9 @@ def play_trained_agent(think=False, agent=None, preset_enemies=None):
         if think:
             print(f">>> Agent chose: {_describe_action(action, vector, enemies)}")
             action_type, card_idx, enemy_idx = GameLogic.decode_action(action, MAX_MONSTERS)
-            if action_type in ('single', 'multi') and card_idx < len(vector['hand']):
-                card_data = GameLogic.vectorize_card(vector['hand'][card_idx]['name'])
+            if (GameLogic.pending_options(vector) is None and action_type in ('single', 'multi')
+                    and card_idx < len(vector['hand'])):
+                card_data = GameLogic.resolve_card(vector['hand'][card_idx], vector)
                 print(f"    Cost: {card_data['cost']}, Damage: {card_data['damage']}, Block: {card_data['block']}")
 
         next_vector, next_enemies, reward, done = GameLogic.step(vector, enemies, action)
