@@ -92,17 +92,19 @@ class ReplayBuffer:
     def __init__(self, capacity=50000):
         self.buffer = deque(maxlen=capacity)
 
-    def push(self, state, action, reward, next_state, done, is_aoe=False):
-        if is_aoe:
-            for _ in range(4):
-                self.buffer.append((state, action, reward, next_state, done))
-        self.buffer.append((state, action, reward, next_state, done))
+    def push(self, state, action, reward, next_state, done, next_legal_actions, is_aoe=False):
+        # Remember which actions are legal next, so the target never uses an illegal one
+        next_legal = np.zeros(ACTION_DIM, dtype=bool)
+        next_legal[next_legal_actions] = True
+        transition = (state, action, reward, next_state, done, next_legal)
+        for _ in range(5 if is_aoe else 1):
+            self.buffer.append(transition)
 
     def sample(self, batch_size):
         batch = random.sample(self.buffer, batch_size)
-        states, actions, rewards, next_states, dones = zip(*batch)
+        states, actions, rewards, next_states, dones, next_legal = zip(*batch)
         return (np.array(states), np.array(actions), np.array(rewards),
-                np.array(next_states), np.array(dones))
+                np.array(next_states), np.array(dones), np.array(next_legal))
 
     def __len__(self):
         return len(self.buffer)
@@ -139,18 +141,20 @@ class DQNAgent:
         if len(self.memory) < self.batch_size:
             return
 
-        states, actions, rewards, next_states, dones = self.memory.sample(self.batch_size)
+        states, actions, rewards, next_states, dones, next_legal = self.memory.sample(self.batch_size)
 
         states = torch.FloatTensor(states)
         actions = torch.LongTensor(actions)
         rewards = torch.FloatTensor(rewards)
         next_states = torch.FloatTensor(next_states)
         dones = torch.FloatTensor(dones)
+        next_legal = torch.BoolTensor(next_legal)
 
         current_q = self.policy_net(states).gather(1, actions.unsqueeze(1)).squeeze()
 
         with torch.no_grad():
-            max_next_q = self.target_net(next_states).max(1)[0]
+            next_q = self.target_net(next_states).masked_fill(~next_legal, float('-inf'))
+            max_next_q = next_q.max(1)[0]
             target_q = rewards + (1 - dones) * self.gamma * max_next_q
 
         loss = nn.SmoothL1Loss()(current_q, target_q)
@@ -202,7 +206,9 @@ def train():
             next_state = GameLogic.encode_state(next_vector, next_enemies, next_vector['hand'])
 
             action_type, _, _ = GameLogic.decode_action(action, MAX_MONSTERS)
-            agent.memory.push(state, action, reward, next_state, done, is_aoe=(action_type == 'multi'))
+            next_legal_actions = GameLogic.get_legal_actions(next_vector, next_enemies)
+            agent.memory.push(state, action, reward, next_state, done, next_legal_actions,
+                              is_aoe=(action_type == 'multi'))
             agent.train_step()
 
             state = next_state

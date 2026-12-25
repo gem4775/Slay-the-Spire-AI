@@ -1,6 +1,8 @@
 from GameLogic import GameLogic
 from EnemyFactory import EnemyFactory
-from train import deal_opening_hand, get_early_deck
+from train import ACTION_DIM, DIMENSIONS, DQNAgent, deal_opening_hand, get_early_deck
+import numpy as np
+import torch
 
 
 def play(names, enemies=None, end_turn=False, draw_pile=(), **player):
@@ -145,6 +147,25 @@ def test_opening_hand_keeps_whole_deck():
         hand, draw = deal_opening_hand(deck)
         eq(len(hand), 5)
         eq(sorted(names(hand + draw)), sorted(names(deck)))
+
+
+def test_training_target_ignores_illegal_actions():
+    agent = DQNAgent(DIMENSIONS, ACTION_DIM)
+    agent.batch_size = 4
+    # Target network that values every action at 1, except illegal action 7 at 1000
+    last = agent.target_net.net[-1]
+    torch.nn.init.zeros_(last.weight)
+    torch.nn.init.ones_(last.bias)
+    last.bias.data[7] = 1000
+    # Policy network that predicts 0 for everything
+    for p in agent.policy_net.net[-1].parameters():
+        torch.nn.init.zeros_(p)
+
+    state = np.zeros(DIMENSIONS, dtype=np.float32)
+    for _ in range(4):
+        agent.memory.push(state, 0, 0.0, state, False, [3, 60])
+    # Target is 0.95 * 1, so smooth L1 loss is 0.95^2 / 2
+    eq(round(agent.train_step(), 4), round(0.95 ** 2 / 2, 4))
 
 
 if __name__ == "__main__":
