@@ -6,6 +6,7 @@ from collections import deque
 import numpy as np
 from numpy.ma.extras import average
 import ironclad_dict
+import relics as relic_data
 from GameLogic import GameLogic
 from EnemyFactory import EnemyFactory, sample_encounter as sample_from_pool
 
@@ -26,9 +27,13 @@ POOL_WEIGHTS = {'easy': 25, 'hard': 40, 'elite': 28, 'boss': 7}
 # Stops a fight that neither side can finish (e.g. endless block); it counts as a loss
 MAX_FIGHT_STEPS = 500
 
-def sample_encounter():
+def sample_room():
+    """Random Act 1 fight. Returns (room, enemies)."""
     pool = random.choices(list(POOL_WEIGHTS), weights=list(POOL_WEIGHTS.values()), k=1)[0]
-    return sample_from_pool(pool)[1]
+    return pool if pool in ('elite', 'boss') else 'normal', sample_from_pool(pool)[1]
+
+def sample_encounter():
+    return sample_room()[1]
 
 def shuffle_enemies(enemies):
     """
@@ -57,15 +62,22 @@ def get_early_deck(max_extra_cards=6):
     num_cards = random.randint(0, max_extra_cards)
     selected_keys = random.sample(eligible_keys, min(num_cards, len(eligible_keys)))
     starter_deck.extend([{'name': key} for key in selected_keys])
+    # Events can upgrade cards and add curses
+    for i in random.sample(range(len(starter_deck)), random.choice([0, 0, 1, 2, 3])):
+        starter_deck[i] = GameLogic.upgrade(starter_deck[i])
+    if random.random() < 0.2:
+        starter_deck.append({'name': random.choice(list(ironclad_dict.CURSE_LIBRARY))})
     return starter_deck
 
-def deal_opening_hand(deck, hand_size=5):
-    """Shuffle the deck and split it into (hand, draw_pile), keeping every card exactly once."""
-    shuffled = random.sample(deck, len(deck))
-    # Innate cards always start in hand (sort is stable, so the rest stays shuffled)
-    shuffled.sort(key=lambda c: not GameLogic.upgraded_card(
-        c['name'], int(c.get('upgraded', 0)))['special'].get('innate', False))
-    return shuffled[:hand_size], shuffled[hand_size:]
+def get_random_relics(max_relics=3):
+    """Burning Blood plus a few random relics, with their counters somewhere in the middle."""
+    owned = {'Burning Blood': 0}
+    for _ in range(random.randint(0, max_relics)):
+        name = relic_data.roll_relic(owned)
+        owned[name] = relic_data.STARTING_COUNTER.get(name, 0)
+        if name in relic_data.COUNTERS:
+            owned[name] = random.randrange(relic_data.COUNTERS[name])
+    return owned
 
 
 # 1. Neural Network
@@ -126,6 +138,7 @@ class DQNAgent:
         self.epsilon_min = 0.01
         self.gamma = 0.95
         self.batch_size = 256
+        self.warmup = 0     # steps to collect before learning starts
 
     def select_action(self, state, legal_actions):
         if random.random() < self.epsilon:
@@ -139,7 +152,7 @@ class DQNAgent:
             return mask.argmax().item()
 
     def train_step(self):
-        if len(self.memory) < self.batch_size:
+        if len(self.memory) < max(self.batch_size, self.warmup):
             return
 
         states, actions, rewards, next_states, dones, next_legal = self.memory.sample(self.batch_size)
@@ -170,23 +183,15 @@ class DQNAgent:
         self.target_net.load_state_dict(self.policy_net.state_dict())
 
 
-def play_fight(agent, deck, enemies, player_hp, max_hp=80, learn=True):
+def play_fight(agent, deck, enemies, player_hp, max_hp=80, learn=True, relics=None, room='normal'):
     """
     Play one fight to the end. With learn=True every step is stored and trained on.
+    relics is {name: counter}; room is 'normal', 'elite' or 'boss'.
     Returns (won, final state vector, total reward).
     """
-    hand, draw = deal_opening_hand(deck)
-    vector = {
-        "player_hp": player_hp,
-        "max_hp": max_hp,
-        "block": 0,
-        "energy": 3,
-        "hand": hand,
-        "draw_pile": draw,
-        "discard_pile": []
-    }
     enemies = shuffle_enemies(enemies)
-    state = GameLogic.encode_state(vector, enemies, hand)
+    vector = GameLogic.start_combat(deck, enemies, player_hp, max_hp, relics, room)
+    state = GameLogic.encode_state(vector, enemies, vector['hand'])
     total_reward = 0
     done = False
 
@@ -219,11 +224,12 @@ def train(num_episodes=10000):
     total_wins = 0
 
     for episode in range(num_episodes):
-        enemies = sample_encounter()
+        room, enemies = sample_room()
         is_nob = any(e['name'] == 'Gremlin Nob' for e in enemies)
         # Fights in a run start at any HP, not just full
         won, _, total_reward = play_fight(agent, get_early_deck(), enemies,
-                                          player_hp=random.randint(30, 80))
+                                          player_hp=random.randint(30, 80),
+                                          relics=get_random_relics(), room=room)
 
         # Update epsilon
         agent.epsilon = max(agent.epsilon_min, agent.epsilon * agent.epsilon_decay)
@@ -291,26 +297,13 @@ def play_trained_agent(think=False, agent=None, preset_enemies=None):
         agent.policy_net.eval()
         agent.epsilon = 0.0
 
-    cards = get_early_deck()
-    hand, remaining = deal_opening_hand(cards)
-
-    vector = {
-        "player_hp": 50,
-        "block": 0,
-        "energy": 3,
-        "hand": hand,
-        "draw_pile": remaining,
-        "discard_pile": []
-    }
-
     if preset_enemies is None:
         enemies = sample_encounter()
     else:
         enemies = preset_enemies.copy()
     enemies = shuffle_enemies(enemies)
-
-    # Fix: encode state using vector, not a separate player_state
-    state = GameLogic.encode_state(vector, enemies, hand)
+    vector = GameLogic.start_combat(get_early_deck(), enemies, player_hp=50)
+    state = GameLogic.encode_state(vector, enemies, vector['hand'])
 
     done = False
     step_num = 0

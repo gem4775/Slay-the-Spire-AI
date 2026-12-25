@@ -302,8 +302,9 @@ ENEMY_REGISTRY = {
         },
         'pick': pick_red_slaver,
     },
-    'Looter': {     # stolen gold is not simulated
+    'Looter': {
         'hp': (44, 48),
+        'stats': lambda: {'thievery': 15},      # gold stolen with every attack
         'moves': {
             'Mug': attack(10),
             'Lunge': attack(12),
@@ -476,6 +477,7 @@ class EnemyFactory:
                 hp = random.randint(*hp)
         monster['hp'] = hp
         monster['max_hp'] = hp
+        monster['thievery'] = 0
         if 'stats' in profile:
             monster.update(profile['stats']())
 
@@ -645,8 +647,8 @@ ENCOUNTER_POOLS = {
 }
 
 
-def sample_encounter(pool, exclude=()):
+def sample_encounter(pool, exclude=(), only=None):
     """Random encounter from a pool, skipping recently fought ones. Returns (name, enemies)."""
-    options = [x for x in ENCOUNTER_POOLS[pool] if x[1] not in exclude]
+    options = [x for x in ENCOUNTER_POOLS[pool] if x[1] not in exclude and only in (None, x[1])]
     _, name, make = random.choices(options, weights=[x[0] for x in options], k=1)[0]
     return name, make()

@@ -6,6 +6,7 @@ import numpy as np
 import copy
 from functools import lru_cache
 from EnemyFactory import EnemyFactory, ENEMY_NAMES
+from relics import COMBAT_RELICS, COUNTERS
 
 SAVE_DIR = "received_json"
 
@@ -92,6 +93,8 @@ class GameLogic:
         library = ironclad_dict.CARD_LIBRARY
         if cardName not in library:
             library = ironclad_dict.STATUS_LIBRARY
+        if cardName not in library:
+            library = ironclad_dict.CURSE_LIBRARY
         delta = copy.deepcopy(library[cardName])
         return delta
 
@@ -143,6 +146,11 @@ class GameLogic:
         if special.get('hits_per_exhaust'):
             data['attack_num'] = max(0, len(state.get('hand', [])) - (1 if in_hand else 0))
 
+        if data['type'] == ironclad_dict.TYPE_ATTACK:
+            data['damage'] += state.get('vigor', 0)
+            if 'Strike' in card['name'] and 'Strike Dummy' in state.get('relics', ()):
+                data['damage'] += 3
+
         if special.get('x_cost'):
             data['cost'] = energy
             data['attack_num'] = energy if x_energy is None else x_energy
@@ -180,8 +188,161 @@ class GameLogic:
             'discard_pile': list(vector.get('discard_pile', [])),
             'exhaust_pile': list(vector.get('exhaust_pile', [])),
             'queue': list(vector.get('queue', [])),         # choices and plays still to resolve
-            'owed_draws': vector.get('owed_draws', 0),      # Dark Embrace draws, paid after the card
+            'owed_draws': vector.get('owed_draws', 0),      # draws paid after the card or enemy turn
+            # Relics, and the effects they give
+            'relics': dict(vector.get('relics', {})),       # relic name: counter
+            'turn': vector.get('turn', 1),
+            'puzzle_used': vector.get('puzzle_used', 0),    # Centennial Puzzle already triggered
+            'skull_active': vector.get('skull_active', 0),  # Red Skull's strength is on
+            'vigor': vector.get('vigor', 0),                # extra damage for the next attack
+            'thorns': vector.get('thorns', 0),              # damage dealt back to attackers
+            'plated_armor': vector.get('plated_armor', 0),  # block every turn, wears off when hit
+            'buffer': vector.get('buffer', 0),              # HP losses that will be prevented
+            'intangible': vector.get('intangible', 0),      # turns in which all damage is 1
+            'next_turn_block': vector.get('next_turn_block', 0),
+            'tail_used': vector.get('tail_used', 0),        # Lizard Tail saved the player
+            'gold_stolen': vector.get('gold_stolen', 0),    # by a Looter that got away
         }
+
+    # -- Relics --------------------------------------------------------------
+
+    @staticmethod
+    def relic_counter(state, name):
+        """Count one more for a relic. True each time it reaches its target."""
+        if name not in state['relics']:
+            return False
+        state['relics'][name] += 1
+        if state['relics'][name] >= COUNTERS[name]:
+            state['relics'][name] = 0
+            return True
+        return False
+
+    @staticmethod
+    def start_combat(deck, enemies, player_hp, max_hp=STARTING_MAX_HP, relics=None, room='normal'):
+        """
+        Shuffle the deck, deal the opening hand and trigger start-of-fight relics.
+        room is 'normal', 'elite' or 'boss'. Changes the enemies in place and returns the state.
+        """
+        state = GameLogic.new_state({'player_hp': player_hp, 'max_hp': max_hp, 'block': 0,
+                                     'energy': 3, 'relics': relics or {}})
+        relics = state['relics']
+        living = [e for e in enemies if e['hp'] > 0]
+
+        if 'Preserved Insect' in relics and room == 'elite':
+            for e in living:
+                e['hp'] = int(e['hp'] * 0.75)
+        GameLogic.heal(state, 2 if 'Blood Vial' in relics else 0)
+        GameLogic.heal(state, 25 if 'Pantograph' in relics and room == 'boss' else 0)
+        state['strength'] += 1 if 'Vajra' in relics else 0
+        if 'Du-Vu Doll' in relics:
+            state['strength'] += sum(c['name'] in ironclad_dict.CURSE_LIBRARY for c in deck)
+        state['dexterity'] += 1 if 'Oddly Smooth Stone' in relics else 0
+        state['vigor'] = 8 if 'Akabeko' in relics else 0
+        state['thorns'] = 3 if 'Bronze Scales' in relics else 0
+        state['plated_armor'] = 4 if 'Thread and Needle' in relics else 0
+        state['buffer'] = 1 if 'Fossilized Helix' in relics else 0
+        if 'Gremlin Visage' in relics and 'Ginger' not in relics:
+            state['weak'] = 1
+        if 'Bag of Marbles' in relics:
+            for e in living:
+                GameLogic.debuff_enemy(state, e, 'vulnerable', 1)
+        GameLogic.check_red_skull(state)
+
+        # Innate cards always start in hand (sort is stable, so the rest stays shuffled)
+        shuffled = random.sample(deck, len(deck))
+        innate = lambda c: bool(c.get('innate') or GameLogic.upgraded_card(
+            c['name'], int(c.get('upgraded', 0)))['special'].get('innate', False))
+        shuffled.sort(key=lambda c: not innate(c))
+        state['draw_pile'] = shuffled
+        hand_size = max(5, min(MAX_HAND_SIZE, sum(map(innate, shuffled))))
+
+        state['block'] = 10 if 'Anchor' in relics else 0
+        state['energy'] += 1 if 'Lantern' in relics else 0
+        GameLogic.start_turn_relics(state, enemies)
+        GameLogic.draw_cards(state, enemies, hand_size + (2 if 'Bag of Preparation' in relics else 0))
+        GameLogic.after_draw_relics(state, enemies)
+        GameLogic.settle_enemies(enemies)
+        return state
+
+    @staticmethod
+    def start_turn_relics(state, enemies):
+        relics = state['relics']
+        if GameLogic.relic_counter(state, 'Happy Flower'):
+            state['energy'] += 1
+        if GameLogic.relic_counter(state, 'Incense Burner'):
+            state['intangible'] += 1
+        if 'Horn Cleat' in relics and state['turn'] == 2:
+            GameLogic.gain_block(state, enemies, 14)
+        if "Captain's Wheel" in relics and state['turn'] == 3:
+            GameLogic.gain_block(state, enemies, 18)
+        if 'Mercury Hourglass' in relics:
+            GameLogic.damage_all(state, enemies, 3)
+
+    @staticmethod
+    def after_draw_relics(state, enemies):
+        if 'Warped Tongs' in state['relics']:
+            upgradable = [i for i, c in enumerate(state['hand']) if GameLogic.can_upgrade(c)]
+            if upgradable:
+                i = random.choice(upgradable)
+                state['hand'][i] = GameLogic.upgrade(state['hand'][i])
+        GameLogic.pay_owed_draws(state, enemies)
+
+    @staticmethod
+    def card_played_relics(state, enemies, card_type):
+        """Relics that react to a card, after its own effects."""
+        relics, this_turn = state['relics'], state['this_turn']
+        this_turn['cards'] = this_turn.get('cards', 0) + 1
+        if card_type == ironclad_dict.TYPE_ATTACK:
+            this_turn['attacks'] = this_turn.get('attacks', 0) + 1
+            if this_turn['attacks'] % 3 == 0:
+                state['dexterity'] += 1 if 'Kunai' in relics else 0
+                state['strength'] += 1 if 'Shuriken' in relics else 0
+                GameLogic.gain_block(state, enemies, 4 if 'Ornamental Fan' in relics else 0)
+            if GameLogic.relic_counter(state, 'Nunchaku'):
+                state['energy'] += 1
+        elif card_type == ironclad_dict.TYPE_SKILL:
+            this_turn['skills'] = this_turn.get('skills', 0) + 1
+            if this_turn['skills'] % 3 == 0 and 'Letter Opener' in relics:
+                GameLogic.damage_all(state, enemies, 5)
+        elif card_type == ironclad_dict.TYPE_POWER:
+            GameLogic.heal(state, 2 if 'Bird-Faced Urn' in relics else 0)
+            if 'Mummified Hand' in relics:
+                costly = [i for i, c in enumerate(state['hand'])
+                          if GameLogic.resolve_card(c, state)['cost'] > 0
+                          and not GameLogic.resolve_card(c, state)['special'].get('unplayable')]
+                if costly:
+                    i = random.choice(costly)
+                    state['hand'][i] = {**state['hand'][i], 'free_this_turn': True}
+        if GameLogic.relic_counter(state, 'Ink Bottle'):
+            state['owed_draws'] += 1
+
+    @staticmethod
+    def check_red_skull(state):
+        if 'Red Skull' not in state['relics']:
+            return
+        active = int(0 < state['player_hp'] <= state['max_hp'] / 2)
+        state['strength'] += 3 * (active - state['skull_active'])
+        state['skull_active'] = active
+
+    @staticmethod
+    def heal(state, amount):
+        if amount <= 0:
+            return
+        if 'Magic Flower' in state['relics']:
+            amount = int(amount * 1.5 + 0.5)
+        state['player_hp'] = max(state['player_hp'], min(state['max_hp'], state['player_hp'] + amount))
+        GameLogic.check_red_skull(state)
+
+    @staticmethod
+    def debuff_player(state, debuff, amount):
+        immune = {'weak': 'Ginger', 'frail': 'Turnip'}.get(debuff)
+        if amount > 0 and immune not in state['relics']:
+            state[debuff] += amount
+
+    @staticmethod
+    def pay_owed_draws(state, enemies):
+        owed, state['owed_draws'] = state['owed_draws'], 0
+        GameLogic.draw_cards(state, enemies, owed)
 
     # -- Basic combat events -------------------------------------------------
 
@@ -197,13 +358,19 @@ class GameLogic:
         """
         blocked = min(enemy.get('block', 0), damage)
         enemy['block'] = enemy.get('block', 0) - blocked
-        lost = min(enemy['hp'], damage - blocked)
+        unblocked = damage - blocked
+        if attack and 0 < unblocked < 5 and 'The Boot' in state['relics']:
+            unblocked = 5
+        lost = min(enemy['hp'], unblocked)
         if lost <= 0:
             return 0
         enemy['hp'] -= lost
 
         if enemy['hp'] <= 0:
             state['vulnerable'] += enemy.get('spore_cloud', 0)
+            if 'Gremlin Horn' in state['relics']:
+                state['energy'] += 1
+                state['owed_draws'] += 1
             return lost
 
         if attack and enemy.get('angry', 0) > 0:
@@ -231,11 +398,17 @@ class GameLogic:
                 e['block'] += e.pop('pending_block')
 
     @staticmethod
-    def damage_player(state, damage):
-        """Damage from an enemy that block can absorb."""
+    def damage_player(state, damage, attack=False):
+        """Damage that block can absorb. attack=True for an enemy's attack."""
+        if state['intangible'] > 0:
+            damage = min(damage, 1)
         blocked = min(state['block'], damage)
         state['block'] -= blocked
-        GameLogic.lose_hp(state, damage - blocked, own_card=False)
+        damage -= blocked
+        if attack and 0 < damage <= 5 and 'Torii' in state['relics']:
+            damage = 1
+        if GameLogic.lose_hp(state, damage, own_card=False) and attack and state['plated_armor'] > 0:
+            state['plated_armor'] -= 1
 
     @staticmethod
     def card_block(state, amount):
@@ -262,13 +435,35 @@ class GameLogic:
 
     @staticmethod
     def lose_hp(state, amount, own_card=True):
-        """Lose HP. Rupture reacts when one of the player's own cards caused it."""
+        """
+        Lose HP. Rupture reacts when one of the player's own cards caused it.
+        Returns the HP actually lost.
+        """
+        relics = state['relics']
+        if amount > 0 and state['intangible'] > 0:
+            amount = 1
+        if amount > 0 and state['buffer'] > 0:
+            state['buffer'] -= 1
+            return 0
+        if 'Tungsten Rod' in relics:
+            amount -= 1
         if amount <= 0:
-            return
+            return 0
         state['player_hp'] -= amount
         state['hp_losses'] += 1
         if own_card:
             state['strength'] += state['powers'].get('strength_on_card_hp_loss', 0)
+        if state['player_hp'] <= 0 and relics.get('Lizard Tail', 0) > 0:
+            relics['Lizard Tail'] = 0
+            state['tail_used'] = 1
+            state['player_hp'] = max(1, state['max_hp'] // 2)
+        if 'Centennial Puzzle' in relics and not state['puzzle_used']:
+            state['puzzle_used'] = 1
+            state['owed_draws'] += 3
+        if 'Self-Forming Clay' in relics:
+            state['next_turn_block'] += 3
+        GameLogic.check_red_skull(state)
+        return amount
 
     @staticmethod
     def draw_cards(state, enemies, count):
@@ -290,10 +485,12 @@ class GameLogic:
 
     @staticmethod
     def reshuffle_if_empty(state):
-        if not state['draw_pile']:
+        if not state['draw_pile'] and state['discard_pile']:
             state['draw_pile'] = state['discard_pile']
             random.shuffle(state['draw_pile'])
             state['discard_pile'] = []
+            if GameLogic.relic_counter(state, 'Sundial'):
+                state['energy'] += 2
 
     @staticmethod
     def exhaust_card(state, enemies, card, add_to_pile=True):
@@ -304,6 +501,10 @@ class GameLogic:
         state['energy'] += data['special'].get('energy_when_exhausted', 0)
         GameLogic.gain_block(state, enemies, state['powers'].get('block_on_exhaust', 0))
         state['owed_draws'] += state['powers'].get('draw_on_exhaust', 0)
+        if "Charon's Ashes" in state['relics']:
+            GameLogic.damage_all(state, enemies, 3)
+        if 'Dead Branch' in state['relics'] and not GameLogic.fight_over(state, enemies):
+            GameLogic.add_to_hand(state, {'name': random.choice(GameLogic.random_card_pool())})
 
     @staticmethod
     def add_to_hand(state, card):
@@ -327,6 +528,17 @@ class GameLogic:
         x_energy = state['energy'] if x_energy is None else x_energy
         if mode == 'normal':
             state['energy'] -= data['cost']
+        if mode != 'replay':
+            for held in state['hand']:  # Pain
+                GameLogic.lose_hp(state, GameLogic.upgraded_card(
+                    held['name'], 0)['special'].get('hp_loss_per_card_played', 0))
+            if state['player_hp'] <= 0:
+                return
+        if data['type'] == ironclad_dict.TYPE_CURSE:  # only playable with Blue Candle
+            GameLogic.lose_hp(state, 1)
+            GameLogic.exhaust_card(state, enemies, card)
+            GameLogic.card_played_relics(state, enemies, data['type'])
+            return
 
         repeat = False
         if data['type'] == ironclad_dict.TYPE_ATTACK:
@@ -336,8 +548,12 @@ class GameLogic:
                 repeat = True
         elif data['type'] == ironclad_dict.TYPE_SKILL:
             GameLogic.apply_enrage(enemies)
+        data['double_damage'] = (data['type'] == ironclad_dict.TYPE_ATTACK
+                                 and GameLogic.relic_counter(state, 'Pen Nib'))
 
         GameLogic.apply_card_effects(state, enemies, data, target_idx)
+        if data['type'] == ironclad_dict.TYPE_ATTACK:
+            state['vigor'] = 0
         GameLogic.settle_enemies(enemies)
         if data['type'] == ironclad_dict.TYPE_ATTACK:
             for e in enemies:
@@ -365,6 +581,9 @@ class GameLogic:
             GameLogic.exhaust_card(state, enemies, played)
         else:
             state['discard_pile'].append(played)
+
+        if not GameLogic.fight_over(state, enemies):
+            GameLogic.card_played_relics(state, enemies, data['type'])
 
         if repeat:
             state['queue'].append({'kind': 'play', 'card': played, 'target': target_idx,
@@ -426,8 +645,7 @@ class GameLogic:
                     state['max_hp'] += special['gain_max_hp_on_kill']
                     state['player_hp'] += special['gain_max_hp_on_kill']
             if special.get('heal_unblocked_damage'):
-                healed = min(state['max_hp'], state['player_hp'] + hp_dealt)
-                state['player_hp'] = max(state['player_hp'], healed)
+                GameLogic.heal(state, hp_dealt)
 
         # Player strength and energy
         state['energy'] += special.get('energy_gain', 0)
@@ -499,6 +717,13 @@ class GameLogic:
         excluded = ('Strike_R', 'Bash', 'Feed', 'Reaper')
         return [name for name, c in ironclad_dict.CARD_LIBRARY.items()
                 if c['type'] == ironclad_dict.TYPE_ATTACK and name not in excluded]
+
+    @staticmethod
+    @lru_cache(maxsize=None)
+    def random_card_pool():
+        """Cards Dead Branch can create: no basic cards and no healing cards."""
+        return [name for name in ironclad_dict.CARD_LIBRARY
+                if name not in ('Strike_R', 'Defend_R', 'Bash', 'Feed', 'Reaper')]
 
     # -- Choosing cards ------------------------------------------------------
 
@@ -582,8 +807,9 @@ class GameLogic:
 
         if GameLogic.fight_over(state, enemies):
             state['queue'] = []
-        owed, state['owed_draws'] = state['owed_draws'], 0
-        GameLogic.draw_cards(state, enemies, owed)
+        GameLogic.pay_owed_draws(state, enemies)
+        if 'Unceasing Top' in state['relics'] and not state['hand'] and not state['queue']:
+            GameLogic.draw_cards(state, enemies, 1)
 
     @staticmethod
     def apply_card_monster(state, strength, monster_state, vector):
@@ -594,10 +820,12 @@ class GameLogic:
         if vector['type'] == ironclad_dict.TYPE_ATTACK and vector['attack_num'] > 0:
             # Calculate damage first, THEN apply weak and vulnerable modifiers
             damage = max(0, vector['damage'] + strength * special.get('strength_multiplier', 1))
+            if vector.get('double_damage'):  # Pen Nib
+                damage *= 2
             if state.get('weak', 0) > 0:
                 damage *= 0.75
             if monster_state.get('vulnerable', 0) > 0:
-                damage *= 1.5
+                damage *= 1.75 if 'Paper Phrog' in state['relics'] else 1.5
             damage = int(damage)
             for _ in range(vector['attack_num']):
                 hp_lost += GameLogic.damage_enemy(state, monster_state, damage, attack=True)
@@ -610,25 +838,30 @@ class GameLogic:
         if monster_state['hp'] <= 0:
             return hp_lost
 
-        # Debuffs land after the damage, so a card does not benefit from its own vulnerable.
-        # Each point of Artifact cancels one of them.
-        strength_loss = special.get('enemy_strength_loss', 0)
+        # Debuffs land after the damage, so a card does not benefit from its own vulnerable
         for debuff, amount in (('vulnerable', vector.get('vulnerable', 0)),
                                ('weak', vector.get('weak', 0)),
-                               ('strength', strength_loss)):
-            if amount <= 0:
-                continue
-            if monster_state.get('artifact', 0) > 0:
-                monster_state['artifact'] -= 1
-            elif debuff == 'strength':
-                monster_state['strength'] = monster_state.get('strength', 0) - amount
-                EnemyFactory.refresh_intent_damage(monster_state, -amount)
-            else:
-                monster_state[debuff] = monster_state.get(debuff, 0) + amount
-                monster_state['is_' + debuff] = 1
-                EnemyFactory.refresh_intent_damage(monster_state)
+                               ('strength', special.get('enemy_strength_loss', 0))):
+            GameLogic.debuff_enemy(state, monster_state, debuff, amount)
 
         return hp_lost
+
+    @staticmethod
+    def debuff_enemy(state, enemy, debuff, amount):
+        """Weaken an enemy. Each point of Artifact cancels one debuff."""
+        if amount <= 0:
+            return
+        if enemy.get('artifact', 0) > 0:
+            enemy['artifact'] -= 1
+        elif debuff == 'strength':
+            enemy['strength'] = enemy.get('strength', 0) - amount
+            EnemyFactory.refresh_intent_damage(enemy, -amount)
+        else:
+            enemy[debuff] = enemy.get(debuff, 0) + amount
+            enemy['is_' + debuff] = 1
+            EnemyFactory.refresh_intent_damage(enemy)
+        if debuff == 'vulnerable' and 'Champion Belt' in state['relics']:
+            GameLogic.debuff_enemy(state, enemy, 'weak', 1)
 
     @staticmethod
     def apply_enrage(enemies):
@@ -639,16 +872,31 @@ class GameLogic:
                 EnemyFactory.refresh_intent_damage(e, e['enrage'])
 
     @staticmethod
+    def vulnerable_multiplier(state):
+        """How much more attack damage the player takes right now."""
+        if state.get('vulnerable', 0) <= 0:
+            return 1
+        return 1.25 if 'Odd Mushroom' in state.get('relics', ()) else 1.5
+
+    @staticmethod
     def incoming_damage(enemies, player_state):
         """Total damage living enemies intend to deal this turn, before block."""
         total = 0
         for e in enemies:
             if e['hp'] > 0 and e['intent'] == 'ATTACK':
-                hit = e['intentDamage']
-                if player_state.get('vulnerable', 0) > 0:
-                    hit = int(hit * 1.5)
+                hit = int(e['intentDamage'] * GameLogic.vulnerable_multiplier(player_state))
+                if player_state.get('intangible', 0) > 0:
+                    hit = min(hit, 1)
                 total += hit * e['intentHits']
         return total
+
+    @staticmethod
+    def free_block(state):
+        """Block that will arrive by itself at the end of the turn."""
+        free = state['powers'].get('end_turn_block', 0) + state.get('plated_armor', 0)
+        if state['block'] == 0 and 'Orichalcum' in state.get('relics', ()):
+            free += 6
+        return free
 
     @staticmethod
     def monster_action(enemies, player_state):
@@ -681,19 +929,22 @@ class GameLogic:
         had_ritual = e.get('ritual', 0) > 0
 
         if e['intent'] == 'ATTACK':
-            hit_damage = e['intentDamage']
-            if player_state.get('vulnerable', 0) > 0:
-                hit_damage = int(hit_damage * 1.5)
+            hit_damage = int(e['intentDamage'] * GameLogic.vulnerable_multiplier(player_state))
             for _ in range(e['intentHits']):
-                GameLogic.damage_player(player_state, hit_damage)
-                # Flame Barrier
-                GameLogic.damage_enemy(player_state, e, player_state['this_turn'].get('damage_when_attacked', 0))
+                GameLogic.damage_player(player_state, hit_damage, attack=True)
+                if player_state['player_hp'] <= 0:
+                    return
+                # Flame Barrier and Bronze Scales
+                for thorns in (player_state['this_turn'].get('damage_when_attacked', 0), player_state['thorns']):
+                    if e['hp'] > 0:
+                        GameLogic.damage_enemy(player_state, e, thorns)
                 if e['hp'] <= 0:
                     return
+            e['stolen_gold'] = e.get('stolen_gold', 0) + e.get('thievery', 0)
 
         # Effects on the player
         for debuff in ('vulnerable', 'weak', 'frail', 'entangled'):
-            player_state[debuff] += e.get('applies_' + debuff, 0)
+            GameLogic.debuff_player(player_state, debuff, e.get('applies_' + debuff, 0))
         player_state['strength'] -= e.get('lowers_strength', 0)
         player_state['dexterity'] -= e.get('lowers_dexterity', 0)
         if e.get('upgrades_burns'):
@@ -710,6 +961,7 @@ class GameLogic:
         if e.get('escapes'):
             e['hp'] = 0
             e['escaped'] = True
+            player_state['gold_stolen'] += e.get('stolen_gold', 0)
             return
         if e.get('splits'):
             GameLogic.split_enemy(e, enemies)
@@ -754,6 +1006,12 @@ class GameLogic:
     @staticmethod
     def is_card_playable(card, state, ignore_cost=False):
         data = GameLogic.resolve_card(card, state)
+        limits = [GameLogic.upgraded_card(c['name'], 0)['special'].get('card_limit_in_hand', 99)
+                  for c in state.get('hand', [])]
+        if state.get('this_turn', {}).get('cards', 0) >= min(limits, default=99):
+            return False  # Normality
+        if data['type'] == ironclad_dict.TYPE_CURSE and 'Blue Candle' in state.get('relics', ()):
+            return True
         if data['special'].get('unplayable'):
             return False
         if data['type'] == ironclad_dict.TYPE_ATTACK and state.get('entangled', 0) > 0:
@@ -786,6 +1044,7 @@ class GameLogic:
             ironclad_dict.TYPE_POWER, ironclad_dict.TYPE_STATUS))
         special = card_dict.get("special", {})
         features.extend(float(special.get(name, 0)) for name in ironclad_dict.IMPLEMENTED_SPECIALS)
+        features.append(float(card_type == ironclad_dict.TYPE_CURSE))
         return np.array(features, dtype=np.float32)
 
     @staticmethod
@@ -846,7 +1105,7 @@ class GameLogic:
             sum(c['type'] == ironclad_dict.TYPE_ATTACK for c in cards) / count,
             sum(c['type'] == ironclad_dict.TYPE_SKILL for c in cards) / count,
             sum(c['type'] == ironclad_dict.TYPE_POWER for c in cards) / count,
-            sum(c['type'] == ironclad_dict.TYPE_STATUS for c in cards) / count,
+            sum(c['type'] in (ironclad_dict.TYPE_STATUS, ironclad_dict.TYPE_CURSE) for c in cards) / count,
             sum(c['damage'] * c['attack_num'] for c in cards) / count / 10,
             sum(c['block'] for c in cards) / count / 10,
             sum(c['vulnerable'] for c in cards) / count,
@@ -859,6 +1118,7 @@ class GameLogic:
         this_turn = player_state.get('this_turn', {})
         queue = player_state.get('queue')
         choosing = queue[0]['effect'] if queue else None
+        relics = player_state.get('relics', {})
         return [
             player_state.get('player_hp', 0) / 80,
             player_state.get('block', 0) / 20,
@@ -875,7 +1135,23 @@ class GameLogic:
             len(player_state.get('exhaust_pile', [])) / 20,
         ] + [powers.get(effect, 0) / 3 for effect in POWER_EFFECTS
         ] + [this_turn.get(effect, 0) / 3 for effect in TURN_EFFECTS
-        ] + [float(choosing == effect) for effect in CHOICE_PILES]
+        ] + [float(choosing == effect) for effect in CHOICE_PILES
+        ] + [
+            player_state.get('max_hp', STARTING_MAX_HP) / 80,
+            player_state.get('player_hp', 0) / player_state.get('max_hp', STARTING_MAX_HP),
+            player_state.get('turn', 1) / 10,
+            player_state.get('vigor', 0) / 8,
+            player_state.get('thorns', 0) / 3,
+            player_state.get('plated_armor', 0) / 4,
+            player_state.get('buffer', 0),
+            player_state.get('intangible', 0),
+            player_state.get('next_turn_block', 0) / 10,
+            this_turn.get('attacks', 0) % 3 / 2,
+            this_turn.get('skills', 0) % 3 / 2,
+            this_turn.get('cards', 0) / 5,
+        ] + [float(name in relics) for name in COMBAT_RELICS
+        ] + [relics.get(name, 0) / target for name, target in COUNTERS.items()
+        ] + [relics.get('Lizard Tail', 0)]
 
     @staticmethod
     def encode_state(player_state, enemies, hand, max_enemies=5):
@@ -989,15 +1265,20 @@ class GameLogic:
             "skills_free_and_exhaust": 4.0,
         }
         HEAL_REWARD = 2.0               # per HP, same as the penalty for losing it
+        MAX_HP_REWARD = 2.0             # per point, on top of the HP that comes with it
+        DEXTERITY_REWARD = 2.0          # per point gained (Kunai)
+        CLEANUP_REWARD = 2.0            # for getting a status or curse out of the deck
 
         special = card_data.get('special', {})
         live_after = [e for e in enemies_after if e['hp'] > 0]
+        # Max HP (Feed) lasts for the rest of the run, so it counts even if the fight is over
+        max_hp_reward = (player_after['max_hp'] - player_before['max_hp']) * MAX_HP_REWARD
         if not live_after:
-            return 0  # fight is over, nothing left to set up
+            return max_hp_reward  # nothing left to set up
 
         # Lasting effects are worth less when the fight is nearly over
         fight_left = min(1.0, sum(e['hp'] for e in live_after) / 40)
-        reward = 0
+        reward = max_hp_reward
 
         # Player strength (lasting and until end of turn are valued separately)
         temp_gain = player_after['temp_strength'] - player_before['temp_strength']
@@ -1034,6 +1315,9 @@ class GameLogic:
             reward += cards_drawn * DRAW_REWARD
 
         reward += max(0, player_after['player_hp'] - player_before['player_hp']) * HEAL_REWARD
+        reward += (player_after['dexterity'] - player_before['dexterity']) * DEXTERITY_REWARD * fight_left
+        if card_data['type'] in (ironclad_dict.TYPE_STATUS, ironclad_dict.TYPE_CURSE):
+            reward += CLEANUP_REWARD * fight_left
 
         for effect, weight in POWER_REWARDS.items():
             reward += special.get(effect, 0) * weight * fight_left
@@ -1062,6 +1346,8 @@ class GameLogic:
         ENEMY_SURVIVED_TURN_PENALTY = 1.0
         WEAK_REWARD = 2.0
         WEAK_WASTE_PENALTY = 1.0
+        LIZARD_TAIL_PENALTY = 40        # nearly dying uses up the relic
+        STOLEN_GOLD_PENALTY = 0.2       # per gold a Looter gets away with
 
         end_turn_action = 10 * max_enemies + 10
 
@@ -1156,9 +1442,10 @@ class GameLogic:
                     reward -= WASTED_BLOCK_PENALTY * 3.0
             elif any_attacking:
                 # Only block that stops incoming damage counts, whatever effect it came from
+                # and block that would have come by itself (Metallicize, Orichalcum) does not
                 incoming = GameLogic.incoming_damage(enemies_after, player_state_after)
-                useful_block = (min(player_state_after['block'], incoming)
-                                - min(player_state_before['block'], incoming))
+                useful_block = (min(player_state_after['block'] + GameLogic.free_block(player_state_after), incoming)
+                                - min(player_state_before['block'] + GameLogic.free_block(player_state_before), incoming))
                 reward += max(0, useful_block) * BLOCK_REWARD
             elif pure_block:
                 reward -= WASTED_BLOCK_PENALTY
@@ -1168,6 +1455,9 @@ class GameLogic:
         hp_after = player_state_after['player_hp']
         damage_taken = max(0, hp_before - hp_after)
         reward -= damage_taken * DAMAGE_TAKEN_PENALTY
+        if player_state_after['tail_used'] > player_state_before['tail_used']:
+            reward -= hp_before * DAMAGE_TAKEN_PENALTY - damage_taken * DAMAGE_TAKEN_PENALTY + LIZARD_TAIL_PENALTY
+        reward -= STOLEN_GOLD_PENALTY * (player_state_after['gold_stolen'] - player_state_before['gold_stolen'])
 
         # End turn penalties
         if action == end_turn_action:
@@ -1181,7 +1471,7 @@ class GameLogic:
                     reward -= e['hp'] * ENEMY_SURVIVED_TURN_PENALTY * 3.0
 
             wasted_energy = player_state_before.get('energy', 0)
-            if wasted_energy > 0:
+            if wasted_energy > 0 and 'Ice Cream' not in player_state_before['relics']:
                 playable = vector is not None and any(
                     GameLogic.is_card_playable(c, vector) for c in vector.get('hand', [])
                 )
@@ -1203,15 +1493,28 @@ class GameLogic:
         """End the player's turn, let the enemies act, and start the next turn."""
         powers = state['powers']
 
-        # End of turn: Metallicize, then Burns in hand, then Combust
+        # End of turn: block, then Burns and curses in hand, then Combust
+        relics = state['relics']
+        if state['block'] == 0 and 'Orichalcum' in relics:
+            GameLogic.gain_block(state, enemies, 6)
         GameLogic.gain_block(state, enemies, powers.get('end_turn_block', 0))
+        GameLogic.gain_block(state, enemies, state['plated_armor'])
         for card in state['hand']:
             burn = GameLogic.upgraded_card(card['name'], int(card.get('upgraded', 0)))['special'].get('end_turn_damage_in_hand', 0)
+            if state['intangible'] > 0:
+                burn = min(burn, 1)
             blocked = min(state['block'], burn)
             state['block'] -= blocked
             GameLogic.lose_hp(state, burn - blocked)
+        held = [GameLogic.upgraded_card(c['name'], 0)['special'] for c in state['hand']]
+        for special in held:  # Regret
+            GameLogic.lose_hp(state, special.get('end_turn_loss_per_card', 0) * len(held))
+        curse_weak = sum(special.get('end_turn_weak_in_hand', 0) for special in held)
+        curse_frail = sum(special.get('end_turn_frail_in_hand', 0) for special in held)
         GameLogic.lose_hp(state, powers.get('end_turn_self_damage', 0))
         GameLogic.damage_all(state, enemies, powers.get('end_turn_damage_all', 0))
+        if 'Stone Calendar' in relics and state['turn'] == 7:
+            GameLogic.damage_all(state, enemies, 52)
         GameLogic.settle_enemies(enemies)
         if GameLogic.fight_over(state, enemies):
             return
@@ -1223,8 +1526,7 @@ class GameLogic:
             else:
                 state['discard_pile'].append(card)
         # Cards drawn by Dark Embrace here are kept for next turn
-        owed, state['owed_draws'] = state['owed_draws'], 0
-        GameLogic.draw_cards(state, enemies, owed)
+        GameLogic.pay_owed_draws(state, enemies)
 
         for pile in ('hand', 'draw_pile', 'discard_pile', 'exhaust_pile'):
             state[pile] = [{k: v for k, v in c.items() if k != 'free_this_turn'}
@@ -1235,20 +1537,37 @@ class GameLogic:
         was_entangled = state['entangled']
         GameLogic.monster_action(enemies, state)
         state['entangled'] -= was_entangled
+        state['intangible'] = max(0, state['intangible'] - 1)
+        # Doubt and Shame last through the next turn
+        GameLogic.debuff_player(state, 'weak', curse_weak)
+        GameLogic.debuff_player(state, 'frail', curse_frail)
         for enemy in enemies:
             if enemy['hp'] > 0 and not enemy.pop('new', False):  # new slimes already have an intent
                 EnemyFactory.update_intent(enemy)
 
         # Start of the next turn
-        state['this_turn'] = {}
+        last_turn, state['this_turn'] = state['this_turn'], {}
         if GameLogic.fight_over(state, enemies):
             return
+        state['turn'] += 1
         if not powers.get('keep_block'):
-            state['block'] = 0
-        state['energy'] = 3 + powers.get('start_turn_energy', 0)
+            state['block'] = max(0, state['block'] - 15) if 'Calipers' in relics else 0
+        leftover = state['energy'] if 'Ice Cream' in relics else 0
+        state['energy'] = 3 + powers.get('start_turn_energy', 0) + leftover
+        if 'Art of War' in relics and not last_turn.get('attacks'):
+            state['energy'] += 1
+        GameLogic.pay_owed_draws(state, enemies)  # HP lost or enemies killed during the enemy turn
+        GameLogic.gain_block(state, enemies, state['next_turn_block'])
+        state['next_turn_block'] = 0
+        GameLogic.start_turn_relics(state, enemies)
         state['strength'] += powers.get('start_turn_strength', 0)
         GameLogic.lose_hp(state, powers.get('start_turn_self_damage', 0))
-        GameLogic.draw_cards(state, enemies, 5 + powers.get('start_turn_draw', 0))
+        draw = 5 + powers.get('start_turn_draw', 0)
+        if 'Pocketwatch' in relics and last_turn.get('cards', 0) <= 3:
+            draw += 3
+        GameLogic.draw_cards(state, enemies, draw)
+        GameLogic.after_draw_relics(state, enemies)
+        GameLogic.settle_enemies(enemies)
 
     @staticmethod
     def step(vector, enemies, action, max_enemies=5):

@@ -1604,6 +1604,169 @@ STATUS_LIBRARY = {
     }
 }
 
+# Curses are gained from events and stay in the deck until they are removed
+CURSE_LIBRARY = {
+    "Clumsy": {
+        "type": TYPE_CURSE,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True, "ethereal": True}
+    },
+
+    "Decay": {
+        "type": TYPE_CURSE,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True, "end_turn_damage_in_hand": 2}
+    },
+
+    "Doubt": {
+        "type": TYPE_CURSE,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True, "end_turn_weak_in_hand": 1}
+    },
+
+    "Injury": {
+        "type": TYPE_CURSE,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True}
+    },
+
+    "Normality": {
+        "type": TYPE_CURSE,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True, "card_limit_in_hand": 3}
+    },
+
+    "Pain": {
+        "type": TYPE_CURSE,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True, "hp_loss_per_card_played": 1}
+    },
+
+    "Parasite": {
+        "type": TYPE_CURSE,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True}
+    },
+
+    "Regret": {
+        "type": TYPE_CURSE,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True, "end_turn_loss_per_card": 1}
+    },
+
+    "Shame": {
+        "type": TYPE_CURSE,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True, "end_turn_frail_in_hand": 1}
+    },
+
+    "Writhe": {
+        "type": TYPE_CURSE,
+        "cost": 0,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"unplayable": True, "innate": True}
+    }
+}
+
 SPECIAL_FIELDS = [
     "requires_all_attacks",
     "gain_max_hp_on_kill",
@@ -1670,6 +1833,11 @@ SPECIAL_FIELDS = [
     "double_strength",
     "heal_unblocked_damage",
     "end_turn_damage_in_hand",
+    "end_turn_weak_in_hand",
+    "end_turn_frail_in_hand",
+    "end_turn_loss_per_card",
+    "hp_loss_per_card_played",
+    "card_limit_in_hand",
 ]
 
 # Special effects that GameLogic simulates. A card is only put in training decks when

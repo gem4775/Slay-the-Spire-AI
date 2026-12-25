@@ -1,10 +1,14 @@
 import collections
 import random
 
+import numpy as np
+import torch
+
 import act1
 import ironclad_dict
 from EnemyFactory import ENCOUNTER_POOLS, ENEMY_NAMES, EnemyFactory, sample_encounter
 from GameLogic import GameLogic
+from events import Option, RunState
 from train import DIMENSIONS, DQNAgent, ACTION_DIM, shuffle_enemies
 
 SELF, END = 50, 60  # untargeted card in slot 0, and end turn
@@ -224,25 +228,36 @@ def test_run():
     seen = set()
     for _ in range(60):
         run = act1.play_run(agent, act1.random_policy)
-        seen.add(run["floors"])
-        eq(len(run["deck"]), 10 + len(run["picks"]))
-        eq(run["cleared"], run["floors"] == len(act1.FLOORS))
-        assert 0 <= run["result"] <= 1.5 and run["hp"] <= 80 + 30
+        seen.add(run["fights_won"])
+        eq(run["cleared"], run["hp"] > 0)
+        eq(run["cleared"], run["died_to"] is None)
+        assert 0 <= run["result"] <= 2 and run["hp"] <= run["max_hp"]
+        if run["cleared"]:
+            eq(run["fights_won"], 6)
     assert len(seen) > 1
-    eq(len(act1.play_run(agent, act1.skip_policy)["deck"]), 10)
+    # With everything else switched off, a skipping player keeps the starter deck
+    eq(len(act1.play_run(agent, act1.skip_policy, features=frozenset())["deck"]), 10)
 
 
-def test_picker_learns():
-    random.seed(0)
-    picker = act1.CardPicker(lr=0.003)
+def test_planner_learns():
+    random.seed(0), np.random.seed(0), torch.manual_seed(0)
+    planner = act1.RunPlanner(lr=0.002)
+    states, results = [], []
     for _ in range(400):                                               # Bludgeon good, Clash bad
+        run = RunState()
         card = random.choice(["Bludgeon", "Clash", None])
-        deck = act1.STARTER_DECK + ([card] if card else [])
-        picker.remember(picker.encode(deck, 60, 80, 1), {"Bludgeon": 1.0, "Clash": 0.0, None: 0.5}[card])
-    for _ in range(300):
-        picker.train_step()
-    eq(picker.choose(act1.STARTER_DECK, ["Clash", "Bludgeon"], 60, 80, 1), "Bludgeon")
-    eq(picker.choose(act1.STARTER_DECK, ["Clash"], 60, 80, 1), None)
+        if card:
+            run.add_card(card)
+        states.append(planner.encode(run))
+        results.append({"Bludgeon": 1.0, "Clash": 0.0, None: 0.5}[card])
+    planner.fit(np.stack(states), np.array(results, dtype=np.float32), steps=300)
+    take = lambda c: Option(f"Take {c}", lambda run, d: run.add_card(c))
+    run = RunState()
+    eq(planner.choose(run, [take("Clash"), take("Bludgeon"), Option("Skip")]), 1)
+    eq(planner.choose(run, [take("Clash"), Option("Skip")]), 1)
+    eq(len(run.deck), 10)                                              # planning leaves the run alone
+    eq(planner.decide(run, [take("Clash"), take("Bludgeon")]), "Take Bludgeon")
+    eq(len(run.deck), 11)
 
 
 if __name__ == "__main__":

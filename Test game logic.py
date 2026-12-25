@@ -1,6 +1,6 @@
 from GameLogic import GameLogic
 from EnemyFactory import EnemyFactory
-from train import ACTION_DIM, DIMENSIONS, DQNAgent, deal_opening_hand, get_early_deck
+from train import ACTION_DIM, DIMENSIONS, DQNAgent, get_early_deck
 import numpy as np
 import torch
 
@@ -144,9 +144,9 @@ def test_enemy_block():
 def test_opening_hand_keeps_whole_deck():
     for _ in range(100):
         deck = get_early_deck()
-        hand, draw = deal_opening_hand(deck)
-        eq(len(hand), 5)
-        eq(sorted(names(hand + draw)), sorted(names(deck)))
+        state = GameLogic.start_combat(deck, [attacker()], player_hp=50)
+        eq(len(state["hand"]), 5)
+        eq(sorted(names(state["hand"] + state["draw_pile"])), sorted(names(deck)))
 
 
 def reward_for(card, hand=("Strike_R", "Strike_R"), enemies=None, **player):
@@ -431,7 +431,8 @@ def test_upgrades():
     s = act(start([{"name": "Dual Wield", "upgraded": 1}, "Bash"]), SELF)
     eq(names(s[0]["hand"]), ["Bash"] * 3)
     for _ in range(20):
-        hand, _ = deal_opening_hand(cards(*["Bash"] * 9) + [{"name": "Brutality", "upgraded": 1}])
+        hand = GameLogic.start_combat(cards(*["Bash"] * 9) + [{"name": "Brutality", "upgraded": 1}],
+                                      [attacker()], player_hp=50)["hand"]
         assert "Brutality" in names(hand)
 
 
