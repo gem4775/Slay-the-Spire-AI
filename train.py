@@ -11,7 +11,7 @@ from EnemyFactory import EnemyFactory
 
 MAX_MONSTERS = 5
 CARD_LENGTH = len(GameLogic.encode_card({}))
-PLAYER_LENGTH = 3
+PLAYER_LENGTH = len(GameLogic.encode_player({}))
 ENEMY_FEATURES = len(GameLogic.encode_enemy(EnemyFactory.dummy_monster()))
 
 # State: player + (MAX_MONSTERS * ENEMY_FEATURES) + (10 cards * CARD_LENGTH)
@@ -50,11 +50,21 @@ def get_early_deck():
         {'name': 'Defend_R'}, {'name': 'Defend_R'}, {'name': 'Defend_R'},
         {'name': 'Defend_R'}, {'name': 'Bash'}
     ]
-    eligible_keys = list(ironclad_dict.CARD_LIBRARY.keys())[3:]
+    # Skip cards with a "special" effect that GameLogic does not implement yet
+    eligible_keys = [
+        key for key in list(ironclad_dict.CARD_LIBRARY.keys())[3:]
+        if all(effect in ironclad_dict.IMPLEMENTED_SPECIALS
+               for effect in ironclad_dict.CARD_LIBRARY[key]["special"])
+    ]
     num_cards = random.randint(1, 3)
     selected_keys = random.sample(eligible_keys, min(num_cards, len(eligible_keys)))
     starter_deck.extend([{'name': key} for key in selected_keys])
     return starter_deck
+
+def deal_opening_hand(deck, hand_size=5):
+    """Shuffle the deck and split it into (hand, draw_pile), keeping every card exactly once."""
+    shuffled = random.sample(deck, len(deck))
+    return shuffled[:hand_size], shuffled[hand_size:]
 
 
 # 1. Neural Network
@@ -165,8 +175,7 @@ def train():
 
     for episode in range(10000):
         cards = get_early_deck()
-        hand = random.sample(cards, 5)
-        draw = random.sample(cards, 6)
+        hand, draw = deal_opening_hand(cards)
         vector = {
             "player_hp": 50,
             "block": 0,
@@ -257,7 +266,7 @@ def _describe_action(action, vector, enemies):
         return f"Play {card_name} (AoE/self) [card={card_idx}] (action {action})"
 
 
-def play_trained_agent(think=False, agent=None):
+def play_trained_agent(think=False, agent=None, preset_enemies=None):
     if agent is None:
         agent = DQNAgent(state_dim=DIMENSIONS, action_dim=ACTION_DIM)
         agent.policy_net.load_state_dict(torch.load("trained_model.pth"))
@@ -265,8 +274,7 @@ def play_trained_agent(think=False, agent=None):
         agent.epsilon = 0.0
 
     cards = get_early_deck()
-    hand = random.sample(cards, 5)
-    remaining = [c for c in cards if c not in hand]
+    hand, remaining = deal_opening_hand(cards)
 
     vector = {
         "player_hp": 50,
@@ -277,7 +285,10 @@ def play_trained_agent(think=False, agent=None):
         "discard_pile": []
     }
 
-    enemies = sample_encounter()
+    if preset_enemies is None:
+        enemies = sample_encounter()
+    else:
+        enemies = preset_enemies.copy()
     enemies = shuffle_enemies(enemies)
 
     # Fix: encode state using vector, not a separate player_state
@@ -360,6 +371,9 @@ def eval_all_checkpoints(num_rounds=100):
                    "checkpoint_7000.pth", "checkpoint_8000.pth", "checkpoint_9000.pth",
                    "trained_model.pth"]
 
+    # Pre-generate fixed encounters for fair comparison across all checkpoints
+    fixed_encounters = [sample_encounter() for _ in range(num_rounds)]
+
     agent = DQNAgent(state_dim=DIMENSIONS, action_dim=ACTION_DIM)
     agent.epsilon = 0.0
 
@@ -375,8 +389,8 @@ def eval_all_checkpoints(num_rounds=100):
         agent.policy_net.eval()
 
         hp_results = []
-        for _ in range(num_rounds):
-            hp_results.append(play_trained_agent(think=False, agent=agent))
+        for enemies in fixed_encounters:
+            hp_results.append(play_trained_agent(think=False, agent=agent, preset_enemies=enemies))
 
         wins = sum(1 for h in hp_results if h > 0)
         avg_damage = 50 - average(hp_results)
@@ -390,5 +404,5 @@ if __name__ == "__main__":
     import shutil
     shutil.copy("trained_model.pth", "trained_model_backup.pth")
 
-    #play_trained_agent(Think=True)
-    eval_all_checkpoints(100)
+    play_trained_agent(think=True)
+    #eval_all_checkpoints(100)

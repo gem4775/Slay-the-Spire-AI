@@ -5,6 +5,8 @@ import random
 # Move definitions
 # A move is a plain dict describing one action an enemy can take.
 # Fields mirror the intent keys used throughout GameLogic/train.
+# Intent keys must not share a name with a monster status (vulnerable, enrage, ...):
+# the intent is merged onto the monster every turn and would overwrite it.
 # ---------------------------------------------------------------------------
 
 def attack(damage, hits=1, block_gain=0, strength_gain=0, ritual_gain=0, enrage_gain=0, vulnerable=0):
@@ -15,8 +17,8 @@ def attack(damage, hits=1, block_gain=0, strength_gain=0, ritual_gain=0, enrage_
         'block_gain': block_gain,
         'strength_gain': strength_gain,
         'ritual_gain': ritual_gain,
-        'enrage': enrage_gain,
-        'vulnerable': vulnerable
+        'enrage_gain': enrage_gain,
+        'applies_vulnerable': vulnerable
     }
 
 def buff(strength_gain=0, ritual_gain=0, block_gain=0, enrage_gain=0,  vulnerable=0):
@@ -27,8 +29,8 @@ def buff(strength_gain=0, ritual_gain=0, block_gain=0, enrage_gain=0,  vulnerabl
         'block_gain': block_gain,
         'strength_gain': strength_gain,
         'ritual_gain': ritual_gain,
-        'enrage': enrage_gain,
-        'vulnerable': vulnerable
+        'enrage_gain': enrage_gain,
+        'applies_vulnerable': vulnerable
     }
 
 
@@ -110,7 +112,7 @@ class EnemyFactory:
             'strength_gain': 0,
             'ritual_gain': 0,
             'enrage_gain': 0,
-            'vulnerable': 0,
+            'applies_vulnerable': 0,
         }
 
     @staticmethod
@@ -171,6 +173,7 @@ class EnemyFactory:
         full_intent = EnemyFactory.empty_intent()
         full_intent.update(intent)
         monster.update(full_intent)
+        monster['base_damage'] = monster['intentDamage']
 
         return monster
 
@@ -183,8 +186,18 @@ class EnemyFactory:
         full_intent = EnemyFactory.empty_intent()
         full_intent.update(intent)
         enemy.update(full_intent)
-        if enemy.get('is_weak', 0) == 1:
-            enemy['intentDamage'] = int(enemy.get('intentDamage', 0) * .75)
+        enemy['base_damage'] = enemy['intentDamage']
+        EnemyFactory.refresh_intent_damage(enemy)
+
+    @staticmethod
+    def refresh_intent_damage(enemy: dict, strength_change=0):
+        """Recalculate the current attack after the enemy's strength or weak changes."""
+        if enemy.get('intent') != 'ATTACK':
+            return
+        base = enemy.get('base_damage', enemy.get('intentDamage', 0)) + strength_change
+        enemy['base_damage'] = base
+        multiplier = .75 if enemy.get('weak', 0) > 0 else 1
+        enemy['intentDamage'] = max(0, int(base * multiplier))
 
     # -- Internal helpers ----------------------------------------------------
 
@@ -217,6 +230,7 @@ class EnemyFactory:
         m['block'] = block
         m['intent'] = intent
         m['intentDamage'] = damage if intent == 'ATTACK' else 0
+        m['base_damage'] = m['intentDamage']
         m['intentHits'] = 1 if intent == 'ATTACK' else 0
         return m
 

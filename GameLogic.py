@@ -1,11 +1,21 @@
 import json
 import os
+import random
 import ironclad_dict
 import numpy as np
 import copy
 from EnemyFactory import EnemyFactory
 
 SAVE_DIR = "received_json"
+
+MAX_HAND_SIZE = 10
+
+# Special effects that stay on the player for the rest of combat once played
+POWER_EFFECTS = [
+    "start_turn_strength",
+    "start_turn_energy",
+    "strength_on_card_hp_loss",
+]
 
 class GameLogic:
     @staticmethod
@@ -48,6 +58,19 @@ class GameLogic:
         return delta
 
     @staticmethod
+    def new_player_state(vector):
+        """Player part of the state vector. Effect fields are optional and default to 0."""
+        return {
+            'player_hp': vector['player_hp'],
+            'block': vector['block'],
+            'energy': vector['energy'],
+            'strength': vector.get('strength', 0),
+            'temp_strength': vector.get('temp_strength', 0),
+            'vulnerable': vector.get('vulnerable', 0),
+            'powers': dict(vector.get('powers', {})),
+        }
+
+    @staticmethod
     def apply_card_player(player_state, vector):
         player_state['energy'] = player_state['energy'] - vector['cost']
         player_state['block'] = player_state['block'] + vector['block']
@@ -55,11 +78,63 @@ class GameLogic:
         return player_state
 
     @staticmethod
+    def apply_special_player(player_state, vector, target=None, target_was_vulnerable=False):
+        """
+        Apply the card's special effects on the player (strength, energy, powers).
+        Runs after damage, so a card never boosts its own hit.
+        """
+        special = vector.get('special', {})
+
+        # Rupture: only powers already in play react to this card's HP loss
+        if vector['self_hp_change'] < 0:
+            player_state['strength'] += player_state['powers'].get('strength_on_card_hp_loss', 0)
+
+        player_state['energy'] += special.get('energy_gain', 0)
+        player_state['vulnerable'] += special.get('self_vulnerable', 0)
+        player_state['strength'] += special.get('strength_gain', 0)
+
+        temp_strength = special.get('temp_strength', 0)
+        player_state['strength'] += temp_strength
+        player_state['temp_strength'] += temp_strength
+
+        if special.get('double_strength'):
+            player_state['strength'] *= 2
+
+        if target is not None and target.get('intent') == 'ATTACK':
+            player_state['strength'] += special.get('strength_if_enemy_attacking', 0)
+
+        if target_was_vulnerable:
+            player_state['energy'] += special.get('if_vulnerable_energy', 0)
+
+        for effect in POWER_EFFECTS:
+            if special.get(effect, 0):
+                player_state['powers'][effect] = player_state['powers'].get(effect, 0) + special[effect]
+
+        return player_state
+
+    @staticmethod
+    def draw_cards(hand, draw_pile, discard_pile, count):
+        """Draw up to count cards, reshuffling the discard pile when the draw pile is empty."""
+        for _ in range(count):
+            if len(hand) >= MAX_HAND_SIZE:
+                break
+            if not draw_pile:
+                draw_pile = discard_pile.copy()
+                random.shuffle(draw_pile)
+                discard_pile = []
+            if draw_pile:
+                hand.append(draw_pile.pop(0))
+        return hand, draw_pile, discard_pile
+
+    @staticmethod
     def apply_card_monster(player_state, monster_state, vector):
+        special = vector.get('special', {})
+
         # Calculate damage first, THEN apply vulnerable modifier
         hits = vector.get('attack_num', 1)
+        strength = player_state.get('strength', 0) * special.get('strength_multiplier', 1)
         for _ in range(hits):
-            damage = vector['damage']
+            damage = max(0, vector['damage'] + strength)
             if monster_state.get('vulnerable', 0) > 0:
                 damage = int(damage * 1.5)
 
@@ -77,22 +152,48 @@ class GameLogic:
             monster_state['block'] = monster_state['curl']
             monster_state['curl'] = 0
 
-        if vector.get('type') == 1 and monster_state.get('enrage', 0) > 0:
-            monster_state['strength'] = monster_state['strength'] + monster_state['enrage']
-            if monster_state['intent'] == 'ATTACK':
-                monster_state['intentDamage'] = monster_state.get('intentDamage', 0) + monster_state['enrage']
+        # Debuffs land after the damage, so a card does not benefit from its own vulnerable
+        if vector.get('vulnerable', 0) > 0:
+            monster_state['vulnerable'] = monster_state.get('vulnerable', 0) + vector['vulnerable']
+            monster_state['is_vulnerable'] = 1
+        if vector.get('weak', 0) > 0:
+            monster_state['weak'] = monster_state.get('weak', 0) + vector['weak']
+            monster_state['is_weak'] = 1
+            EnemyFactory.refresh_intent_damage(monster_state)
+
+        strength_loss = special.get('enemy_strength_loss', 0)
+        if strength_loss:
+            monster_state['strength'] = monster_state.get('strength', 0) - strength_loss
+            EnemyFactory.refresh_intent_damage(monster_state, -strength_loss)
 
         return monster_state
 
     @staticmethod
+    def apply_enrage(enemies):
+        """Enraged enemies (Gremlin Nob) gain strength whenever any skill is played."""
+        for e in enemies:
+            if e['hp'] > 0 and e.get('enrage', 0) > 0:
+                e['strength'] = e.get('strength', 0) + e['enrage']
+                EnemyFactory.refresh_intent_damage(e, e['enrage'])
+
+    @staticmethod
     def monster_action(enemies, player_state):
+        # Vulnerable applied by an enemy this turn must not tick down until next turn
+        was_vulnerable = player_state.get('vulnerable', 0) > 0
+
         for e in enemies:
             r_flag = e.get('ritual')
             if e['hp'] <= 0:
                 continue
 
+            # Block from last turn expires now; block gained below lasts through the player's turn
+            e['block'] = e.get('block_gain', 0)
+
             if e['intent'] == 'ATTACK':
-                total_damage = e['intentDamage'] * e['intentHits']
+                hit_damage = e['intentDamage']
+                if player_state.get('vulnerable', 0) > 0:
+                    hit_damage = int(hit_damage * 1.5)
+                total_damage = hit_damage * e['intentHits']
 
                 if player_state['block'] >= total_damage:
                     player_state['block'] -= total_damage
@@ -101,14 +202,16 @@ class GameLogic:
                     player_state['block'] = 0
                     player_state['player_hp'] -= remaining_damage
 
-                if e.get('block_gain', 0) > 0:
-                    e['block'] = e.get('block', 0) + e['block_gain']
+                if e.get('applies_vulnerable', 0) > 0:
+                    player_state['vulnerable'] = player_state.get('vulnerable', 0) + e['applies_vulnerable']
 
             elif e['intent'] == 'OTHER':
                 if e.get('strength_gain', 0) > 0:
                     e['strength'] = e.get('strength', 0) + e['strength_gain']
                 if e.get('ritual_gain', 0) > 0:
                     e['ritual'] += e['ritual_gain']
+                if e.get('enrage_gain', 0) > 0:
+                    e['enrage'] = e.get('enrage', 0) + e['enrage_gain']
 
             # Ritual applies every turn regardless of intent
             if e.get('ritual', 0) > 0 and r_flag:
@@ -121,7 +224,8 @@ class GameLogic:
                 e['weak'] -= 1
                 e['is_weak'] = 1 if e['weak'] > 0 else 0
 
-            e['block'] = 0
+        if was_vulnerable:
+            player_state['vulnerable'] -= 1
 
         return player_state
 
@@ -145,6 +249,8 @@ class GameLogic:
             card_dict.get("target_all", 0),
             card_dict.get("target_self", 0),
         ]
+        special = card_dict.get("special", {})
+        features.extend(float(special.get(name, 0)) for name in ironclad_dict.IMPLEMENTED_SPECIALS)
         return np.array(features, dtype=np.float32)
 
     @staticmethod
@@ -173,13 +279,21 @@ class GameLogic:
         ]
 
     @staticmethod
+    def encode_player(player_state):
+        """Encode the player into a fixed-size feature vector."""
+        powers = player_state.get('powers', {})
+        return [
+            player_state.get('player_hp', 0) / 80,
+            player_state.get('block', 0) / 20,
+            player_state.get('energy', 0) / 3,
+            player_state.get('strength', 0) / 10,
+            player_state.get('temp_strength', 0) / 10,
+            player_state.get('vulnerable', 0) / 5,
+        ] + [powers.get(effect, 0) / 3 for effect in POWER_EFFECTS]
+
+    @staticmethod
     def encode_state(player_state, enemies, hand, max_enemies=5):
-        # Player (3 features)
-        player_features = [
-            player_state['player_hp'] / 80,
-            player_state['block'] / 20,
-            player_state['energy'] / 3
-        ]
+        player_features = GameLogic.encode_player(player_state)
 
         # Enemies: pad to max_enemies slots; dead/missing = zeros
         _dummy = [0.0] * len(GameLogic.encode_enemy(EnemyFactory.dummy_monster()))
@@ -400,13 +514,7 @@ class GameLogic:
         Apply one action (card play or end turn).
         Returns: (next_vector, next_enemies, reward, done)
         """
-        import random
-
-        player_state_before = {
-            'player_hp': vector['player_hp'],
-            'block': vector['block'],
-            'energy': vector['energy']
-        }
+        player_state_before = GameLogic.new_player_state(vector)
         enemies_before = copy.deepcopy(enemies)
 
         player_state = copy.deepcopy(player_state_before)
@@ -414,6 +522,7 @@ class GameLogic:
         hand = copy.copy(vector['hand'])
         draw_pile = copy.copy(vector.get('draw_pile', []))
         discard_pile = copy.copy(vector.get('discard_pile', []))
+        exhaust_pile = copy.copy(vector.get('exhaust_pile', []))
 
         done = False
         turn_ended = False
@@ -429,40 +538,60 @@ class GameLogic:
             card_idx = decoded_card_idx
             card = hand[card_idx]
             card_data = GameLogic.vectorize_card(card['name'])
+            special = card_data['special']
+            target = None
+            target_was_vulnerable = False
 
+            # The card leaves the hand before its effects happen
+            played_card = hand.pop(card_idx)
             player_state = GameLogic.apply_card_player(player_state, card_data)
 
             if action_type == 'single':
-                if (card_data['damage'] > 0 and
-                        target_enemy_idx < len(enemies) and
+                if (target_enemy_idx < len(enemies) and
                         enemies[target_enemy_idx]['hp'] > 0):
+                    target = enemies[target_enemy_idx]
+                    target_was_vulnerable = target.get('vulnerable', 0) > 0
                     enemies[target_enemy_idx] = GameLogic.apply_card_monster(
-                        player_state, enemies[target_enemy_idx], card_data
+                        player_state, target, card_data
                     )
             else:
                 # AoE: apply to all living enemies
-                if card_data['damage'] > 0:
+                if card_data['target_all'] == 1:
                     for i, e in enumerate(enemies):
                         if e['hp'] > 0:
                             enemies[i] = GameLogic.apply_card_monster(
                                 player_state, enemies[i], card_data
                             )
 
-            cards_to_draw = card_data.get('draw', 0)
-            for _ in range(cards_to_draw):
-                if not draw_pile:
-                    draw_pile = discard_pile.copy()
-                    random.shuffle(draw_pile)
-                    discard_pile = []
-                if draw_pile:
-                    hand.append(draw_pile.pop(0))
+            player_state = GameLogic.apply_special_player(
+                player_state, card_data, target, target_was_vulnerable
+            )
+            if card_data['type'] == ironclad_dict.TYPE_SKILL:
+                GameLogic.apply_enrage(enemies)
 
-            played_card = hand.pop(card_idx)
-            discard_pile.append(played_card)
+            cards_to_draw = card_data.get('draw', 0)
+            if target_was_vulnerable:
+                cards_to_draw += special.get('if_vulnerable_draw', 0)
+            hand, draw_pile, discard_pile = GameLogic.draw_cards(
+                hand, draw_pile, discard_pile, cards_to_draw
+            )
+
+            # Powers leave the deck for the rest of combat without being exhausted
+            if special.get('exhaust'):
+                exhaust_pile.append(played_card)
+            elif card_data['type'] != ironclad_dict.TYPE_POWER:
+                discard_pile.append(played_card)
 
         if turn_ended:
-            discard_pile.extend(hand)
+            for card in hand:
+                if GameLogic.vectorize_card(card['name'])['special'].get('ethereal'):
+                    exhaust_pile.append(card)
+                else:
+                    discard_pile.append(card)
             hand = []
+
+            player_state['strength'] -= player_state['temp_strength']
+            player_state['temp_strength'] = 0
 
             player_state = GameLogic.monster_action(enemies, player_state)
             for enemy in enemies:
@@ -470,15 +599,10 @@ class GameLogic:
                     EnemyFactory.update_intent(enemy)
 
             player_state['block'] = 0
-            player_state['energy'] = 3
+            player_state['energy'] = 3 + player_state['powers'].get('start_turn_energy', 0)
+            player_state['strength'] += player_state['powers'].get('start_turn_strength', 0)
 
-            for _ in range(5):
-                if not draw_pile:
-                    draw_pile = discard_pile.copy()
-                    random.shuffle(draw_pile)
-                    discard_pile = []
-                if draw_pile:
-                    hand.append(draw_pile.pop(0))
+            hand, draw_pile, discard_pile = GameLogic.draw_cards(hand, draw_pile, discard_pile, 5)
 
         if player_state['player_hp'] <= 0:
             done = True
@@ -486,12 +610,11 @@ class GameLogic:
             done = True
 
         next_vector = {
-            'player_hp': player_state['player_hp'],
-            'block': player_state['block'],
-            'energy': player_state['energy'],
+            **player_state,
             'hand': hand,
             'draw_pile': draw_pile,
-            'discard_pile': discard_pile
+            'discard_pile': discard_pile,
+            'exhaust_pile': exhaust_pile
         }
 
         reward = GameLogic.calculate_reward(
