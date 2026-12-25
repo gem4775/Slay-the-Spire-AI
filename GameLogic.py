@@ -177,6 +177,18 @@ class GameLogic:
                 EnemyFactory.refresh_intent_damage(e, e['enrage'])
 
     @staticmethod
+    def incoming_damage(enemies, player_state):
+        """Total damage living enemies intend to deal this turn, before block."""
+        total = 0
+        for e in enemies:
+            if e['hp'] > 0 and e['intent'] == 'ATTACK':
+                hit = e['intentDamage']
+                if player_state.get('vulnerable', 0) > 0:
+                    hit = int(hit * 1.5)
+                total += hit * e['intentHits']
+        return total
+
+    @staticmethod
     def monster_action(enemies, player_state):
         # Vulnerable applied by an enemy this turn must not tick down until next turn
         was_vulnerable = player_state.get('vulnerable', 0) > 0
@@ -366,8 +378,76 @@ class GameLogic:
             return ('single', card_idx, enemy_idx)
 
     @staticmethod
+    def effect_reward(card_data, player_before, player_after, enemies_before, enemies_after,
+                      hand_after, cards_drawn):
+        """
+        Reward for playing a card's special effects (strength, energy, draw, powers).
+        Based on what actually changed, so an effect that did nothing earns nothing.
+        """
+        STRENGTH_REWARD = 2.0           # per point of lasting strength
+        TEMP_STRENGTH_REWARD = 1.0      # per point, only with an attack left to use it
+        ENEMY_STRENGTH_REWARD = 2.0     # per point removed; negative when Nob enrages
+        ENERGY_REWARD = 1.5             # per energy the hand can still spend
+        DRAW_REWARD = 0.5               # per card drawn with energy left
+        NO_EFFECT_PENALTY = 3.0
+        POWER_REWARDS = {
+            "start_turn_strength": 4.0,
+            "start_turn_energy": 4.0,
+            "strength_on_card_hp_loss": 1.0,
+        }
+
+        special = card_data.get('special', {})
+        live_after = [e for e in enemies_after if e['hp'] > 0]
+        if not live_after:
+            return 0  # fight is over, nothing left to set up
+
+        # Lasting effects are worth less when the fight is nearly over
+        fight_left = min(1.0, sum(e['hp'] for e in live_after) / 40)
+        reward = 0
+
+        # Player strength (lasting and until end of turn are valued separately)
+        temp_gain = player_after['temp_strength'] - player_before['temp_strength']
+        strength_gain = player_after['strength'] - player_before['strength'] - temp_gain
+        reward += strength_gain * STRENGTH_REWARD * fight_left
+        hand_data = [GameLogic.vectorize_card(c['name']) for c in hand_after]
+        can_attack = any(c['type'] == ironclad_dict.TYPE_ATTACK and c['cost'] <= player_after['energy']
+                         for c in hand_data)
+        if can_attack:
+            reward += temp_gain * TEMP_STRENGTH_REWARD
+
+        # Strength cards played when they could not do anything
+        gives_strength = special.get('double_strength') or special.get('strength_if_enemy_attacking')
+        if (gives_strength and strength_gain <= 0) or (temp_gain > 0 and not can_attack):
+            reward -= NO_EFFECT_PENALTY
+
+        # Enemy strength: rewards Disarm, penalizes feeding an enraged Nob
+        for eb, ea in zip(enemies_before, enemies_after):
+            if ea['hp'] > 0:
+                change = ea.get('strength', 0) - eb.get('strength', 0)
+                reward -= change * ENEMY_STRENGTH_REWARD * fight_left
+
+        # Energy only counts if the hand has cards to spend it on
+        energy_gain = player_after['energy'] - (player_before['energy'] - card_data['cost'])
+        if energy_gain > 0:
+            hand_cost = sum(c['cost'] for c in hand_data)
+            usable = (min(player_after['energy'], hand_cost)
+                      - min(player_after['energy'] - energy_gain, hand_cost))
+            reward += usable * ENERGY_REWARD
+            if usable == 0:
+                reward -= NO_EFFECT_PENALTY
+
+        if player_after['energy'] > 0:
+            reward += cards_drawn * DRAW_REWARD
+
+        for effect, weight in POWER_REWARDS.items():
+            reward += special.get(effect, 0) * weight * fight_left
+
+        return reward
+
+    @staticmethod
     def calculate_reward(action, card_data, player_state_before, player_state_after,
-                         enemies_before, enemies_after, done, max_enemies=5, vector=None):
+                         enemies_before, enemies_after, done, max_enemies=5, vector=None,
+                         hand_after=(), cards_drawn=0):
         """
         Calculate reward for a single step.
         Tune all reward weights here.
@@ -410,7 +490,6 @@ class GameLogic:
 
         # Aggregate live enemy info for reward shaping
         live_enemies_before = [e for e in enemies_before if e['hp'] > 0]
-        first_live = live_enemies_before[0] if live_enemies_before else None
         any_attacking = any(e.get('intent') == 'ATTACK' for e in live_enemies_before)
         all_buffing = all(e.get('intent') == 'OTHER' for e in live_enemies_before) and len(live_enemies_before) > 0
         any_killable = any(e['hp'] <= 10 for e in live_enemies_before)
@@ -426,40 +505,46 @@ class GameLogic:
 
         reward += total_damage_dealt * DAMAGE_REWARD
 
+        # Debuffs are scored on every enemy the card hit and left alive
+        if card_data and card_data.get('target_all', 0) == 1:
+            debuffed = [i for i, e in enumerate(enemies_before) if e['hp'] > 0]
+        elif action_type == 'single' and target_idx < len(enemies_before):
+            debuffed = [target_idx]
+        else:
+            debuffed = []
+        debuffed = [enemies_before[i] for i in debuffed if enemies_after[i]['hp'] > 0]
+
         # Vulnerable handling
-        if card_data and card_data.get('vulnerable', 0) > 0 and first_live:
-            action_type, card_idx, enemy_idx = GameLogic.decode_action(action, max_enemies)
-            if action_type == 'single' and enemy_idx < len(enemies_before):
-                target_before = enemies_before[enemy_idx]
-            else:
-                target_before = first_live
+        if card_data and card_data.get('vulnerable', 0) > 0:
+            for target_before in debuffed:
+                vuln_before = target_before.get('vulnerable', 0)
+                hp_scaling = target_before['hp'] / target_before.get('max_hp', 44)
 
-            vuln_before = target_before.get('vulnerable', 0)
-            hp_scaling = target_before['hp'] / target_before.get('max_hp', 44)
-
-            if vuln_before == 0:
-                reward += VULNERABLE_REWARD * card_data['vulnerable'] * (1.0 + hp_scaling)
-            elif vuln_before >= 2:
-                reward -= VULNERABLE_WASTE_PENALTY
-            elif vuln_before == 1:
-                reward += 1.0
+                if vuln_before == 0:
+                    reward += VULNERABLE_REWARD * card_data['vulnerable'] * (1.0 + hp_scaling)
+                elif vuln_before >= 2:
+                    reward -= VULNERABLE_WASTE_PENALTY
+                elif vuln_before == 1:
+                    reward += 1.0
 
         # Weak handling
-        if card_data and card_data.get('weak', 0) > 0 and first_live:
-            action_type, card_idx, enemy_idx = GameLogic.decode_action(action, max_enemies)
-            if action_type == 'single' and enemy_idx < len(enemies_before):
-                target_before = enemies_before[enemy_idx]
-            else:
-                target_before = first_live
+        if card_data and card_data.get('weak', 0) > 0:
+            for target_before in debuffed:
+                weak_before = target_before.get('weak', 0)
 
-            weak_before = target_before.get('weak', 0)
+                if weak_before == 0:
+                    reward += WEAK_REWARD * card_data['weak']
+                elif weak_before >= 2:
+                    reward -= WEAK_WASTE_PENALTY
+                elif weak_before == 1:
+                    reward += 1.0
 
-            if weak_before == 0:
-                reward += WEAK_REWARD * card_data['weak']
-            elif weak_before >= 2:
-                reward -= WEAK_WASTE_PENALTY
-            elif weak_before == 1:
-                reward += 1.0
+        # Strength, energy, draw and powers
+        if card_data:
+            reward += GameLogic.effect_reward(
+                card_data, player_state_before, player_state_after,
+                enemies_before, enemies_after, hand_after, cards_drawn
+            )
 
         # Block handling — penalize harder when enemy is in kill range
         if card_data and not enemy_killed:
@@ -469,7 +554,11 @@ class GameLogic:
                     if card_data.get('damage', 0) == 0:
                         reward -= WASTED_BLOCK_PENALTY * 3.0
                 elif any_attacking:
-                    reward += block_gained * BLOCK_REWARD
+                    # Only block that stops incoming damage counts
+                    incoming = GameLogic.incoming_damage(enemies_after, player_state_after)
+                    useful_block = (min(player_state_after['block'], incoming)
+                                    - min(player_state_before['block'], incoming))
+                    reward += useful_block * BLOCK_REWARD
                 else:
                     if card_data.get('damage', 0) == 0:
                         reward -= WASTED_BLOCK_PENALTY
@@ -528,6 +617,7 @@ class GameLogic:
         turn_ended = False
         card_data = None
         card_idx = None
+        cards_drawn = 0
 
         action_type, decoded_card_idx, target_enemy_idx = GameLogic.decode_action(action, max_enemies)
 
@@ -572,9 +662,11 @@ class GameLogic:
             cards_to_draw = card_data.get('draw', 0)
             if target_was_vulnerable:
                 cards_to_draw += special.get('if_vulnerable_draw', 0)
+            hand_size = len(hand)
             hand, draw_pile, discard_pile = GameLogic.draw_cards(
                 hand, draw_pile, discard_pile, cards_to_draw
             )
+            cards_drawn = len(hand) - hand_size
 
             # Powers leave the deck for the rest of combat without being exhausted
             if special.get('exhaust'):
@@ -626,6 +718,8 @@ class GameLogic:
             enemies_after=enemies,
             done=done,
             vector=vector,
+            hand_after=hand,
+            cards_drawn=cards_drawn,
         )
 
         return next_vector, enemies, reward, done

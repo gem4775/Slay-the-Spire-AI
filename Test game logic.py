@@ -149,6 +149,44 @@ def test_opening_hand_keeps_whole_deck():
         eq(sorted(names(hand + draw)), sorted(names(deck)))
 
 
+def reward_for(card, hand=("Strike_R", "Strike_R"), enemies=None, **player):
+    """Reward for playing one card with the given other cards in hand."""
+    vector = {"player_hp": 50, "block": 0, "energy": 3, "draw_pile": [], "discard_pile": [],
+              "hand": [{"name": n} for n in (card, *hand)], **player}
+    single = GameLogic.vectorize_card(card)["target_single"] == 1
+    return GameLogic.step(vector, enemies or [attacker()], 0 if single else 50)[2]
+
+
+def test_reward_strength():
+    eq(reward_for("Inflame"), 4.0)
+    eq(reward_for("Inflame", enemies=[attacker(hp=20)]), 2.0)  # worth less late in a fight
+    eq(reward_for("Demon Form"), 8.0)
+    eq(reward_for("Flex"), 2.0)
+    eq(reward_for("Flex", hand=["Defend_R"]), -3.0)            # no attack to use it on
+    eq(reward_for("Limit Break", strength=3), 6.0)
+    eq(reward_for("Limit Break"), -3.0)
+    eq(reward_for("Spot Weakness"), 6.0)
+    eq(reward_for("Spot Weakness", enemies=[attacker(intent="OTHER")]), -3.0)
+    eq(reward_for("Disarm"), 4.0)
+
+
+def test_reward_energy():
+    eq(reward_for("Seeing Red", hand=["Bash", "Bash"]), 3.0)
+    eq(reward_for("Seeing Red", hand=["Strike_R"]), -3.0)      # energy with nothing to buy
+
+
+def test_reward_block_and_enrage():
+    eq(reward_for("Defend_R"), 2.0)
+    eq(reward_for("Impervious"), 4.0)                          # 10 incoming, not 30 block
+    eq(reward_for("Defend_R", block=10), 0)
+    eq(reward_for("Defend_R", enemies=[attacker(enrage=2)]), 2.0 - 4.0)
+
+
+def test_reward_debuffs_every_target():
+    one = reward_for("Intimidate")
+    eq((one, reward_for("Intimidate", enemies=[attacker(), attacker()])), (2.0, 4.0))
+
+
 def test_training_target_ignores_illegal_actions():
     agent = DQNAgent(DIMENSIONS, ACTION_DIM)
     agent.batch_size = 4
