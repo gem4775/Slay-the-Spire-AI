@@ -173,14 +173,14 @@ class DQNAgent:
 
 
 # 4. Training Loop
-def train():
+def train(num_episodes=10000):
     agent = DQNAgent(state_dim=DIMENSIONS, action_dim=ACTION_DIM)
     recent_rewards = deque(maxlen=100)
     recent_wins = deque(maxlen=100)
     recent_nob_results = deque(maxlen=100)  # only populated on Nob fights
     total_wins = 0
 
-    for episode in range(10000):
+    for episode in range(num_episodes):
         cards = get_early_deck()
         hand, draw = deal_opening_hand(cards)
         vector = {
