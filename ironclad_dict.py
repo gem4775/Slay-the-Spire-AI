@@ -1528,10 +1528,15 @@ UPGRADES = {
 
     "Reaper": {
         "damage": 1
+    },
+
+    # Hexaghost upgrades Burns; the player cannot
+    "Burn": {
+        "special": {"end_turn_damage_in_hand": 2}
     }
 }
 
-# Status cards that Ironclad cards add to the deck. Kept out of CARD_LIBRARY so they
+# Status cards that cards and enemies add to the deck. Kept out of CARD_LIBRARY so they
 # are never offered as deck cards.
 STATUS_LIBRARY = {
     "Wound": {
@@ -1548,6 +1553,22 @@ STATUS_LIBRARY = {
         "target_single": 0,
         "target_all": 0,
         "special": {"unplayable": True}
+    },
+
+    "Slimed": {
+        "type": TYPE_STATUS,
+        "cost": 1,
+        "damage": 0,
+        "block": 0,
+        "self_hp_change": 0,
+        "vulnerable": 0,
+        "weak": 0,
+        "draw": 0,
+        "attack_num": 0,
+        "target_self": 0,
+        "target_single": 0,
+        "target_all": 0,
+        "special": {"exhaust": True}
     },
 
     "Dazed": {
@@ -1655,3 +1676,29 @@ SPECIAL_FIELDS = [
 # all of its effects are listed here. Each one is also a card feature in
 # GameLogic.encode_card, so changing this list changes the network input size.
 IMPLEMENTED_SPECIALS = list(SPECIAL_FIELDS)
+
+# Cards offered as rewards after a fight, by rarity
+CARD_RARITIES = {
+    "Common": [
+        "Anger", "Armaments", "Body Slam", "Clash", "Cleave",
+        "Clothesline", "Flex", "Havoc", "Headbutt", "Heavy Blade",
+        "Iron_Wave", "Perfected Strike", "Pommel Strike", "Shrug It Off", "Sword Boomerang",
+        "Thunderclap", "True Grit", "Twin Strike", "Warcry", "Wild Strike",
+    ],
+    "Uncommon": [
+        "Battle Trance", "Blood for Blood", "Bloodletting", "Burning Pact", "Carnage",
+        "Combust", "Dark Embrace", "Disarm", "Dropkick", "Dual Wield",
+        "Entrench", "Evolve", "Feel No Pain", "Fire Breathing", "Flame Barrier",
+        "Ghostly Armor", "Hemokinesis", "Infernal Blade", "Inflame", "Intimidate",
+        "Metallicize", "Power Through", "Pummel", "Rage", "Rampage",
+        "Reckless Charge", "Rupture", "Searing Blow", "Second Wind", "Seeing Red",
+        "Sentinel", "Sever Soul", "Shockwave", "Spot Weakness", "Uppercut",
+        "Whirlwind",
+    ],
+    "Rare": [
+        "Barricade", "Berserk", "Bludgeon", "Brutality", "Corruption",
+        "Demon Form", "Double Tap", "Exhume", "Feed", "Fiend Fire",
+        "Immolate", "Impervious", "Juggernaut", "Limit Break", "Offering",
+        "Reaper",
+    ],
+}

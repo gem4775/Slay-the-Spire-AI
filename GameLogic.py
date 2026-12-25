@@ -5,7 +5,7 @@ import ironclad_dict
 import numpy as np
 import copy
 from functools import lru_cache
-from EnemyFactory import EnemyFactory
+from EnemyFactory import EnemyFactory, ENEMY_NAMES
 
 SAVE_DIR = "received_json"
 
@@ -130,6 +130,8 @@ class GameLogic:
         special = data['special']
         energy = state.get('energy', 0)
 
+        if data['block'] > 0:
+            data['block'] = GameLogic.card_block(state, data['block'])
         data['damage'] += card.get('bonus_damage', 0)
         if special.get('damage_equals_block'):
             data['damage'] = state.get('block', 0)
@@ -165,7 +167,11 @@ class GameLogic:
             'energy': vector['energy'],
             'strength': vector.get('strength', 0),
             'temp_strength': vector.get('temp_strength', 0),
+            'dexterity': vector.get('dexterity', 0),
             'vulnerable': vector.get('vulnerable', 0),
+            'weak': vector.get('weak', 0),
+            'frail': vector.get('frail', 0),
+            'entangled': vector.get('entangled', 0),        # no Attacks this turn
             'hp_losses': vector.get('hp_losses', 0),        # times HP was lost this combat
             'powers': dict(vector.get('powers', {})),       # last the whole combat
             'this_turn': dict(vector.get('this_turn', {})), # expire after the turn
@@ -184,19 +190,66 @@ class GameLogic:
         return state['player_hp'] <= 0 or all(e['hp'] <= 0 for e in enemies)
 
     @staticmethod
-    def damage_enemy(enemy, damage):
-        """Damage from any source. Returns the HP actually lost."""
+    def damage_enemy(state, enemy, damage, attack=False):
+        """
+        Damage from any source, including how the enemy reacts to losing HP.
+        attack=True for Attack cards. Returns the HP actually lost.
+        """
         blocked = min(enemy.get('block', 0), damage)
         enemy['block'] = enemy.get('block', 0) - blocked
         lost = min(enemy['hp'], damage - blocked)
+        if lost <= 0:
+            return 0
         enemy['hp'] -= lost
+
+        if enemy['hp'] <= 0:
+            state['vulnerable'] += enemy.get('spore_cloud', 0)
+            return lost
+
+        if attack and enemy.get('angry', 0) > 0:
+            enemy['strength'] += enemy['angry']
+            EnemyFactory.refresh_intent_damage(enemy, enemy['angry'])
+        if enemy.get('asleep'):
+            EnemyFactory.wake_up(enemy)
+            EnemyFactory.interrupt(enemy, 'Stunned')
+        if enemy.get('mode_shift', 0) > 0:
+            enemy['mode_shift'] = max(0, enemy['mode_shift'] - lost)
+            if enemy['mode_shift'] == 0:
+                # The block arrives once the current card or effect is finished
+                enemy['pending_block'] = 20
+                EnemyFactory.interrupt(enemy, 'Defensive Mode')
+        if enemy.get('split_into') and enemy['hp'] <= enemy['max_hp'] / 2 and not enemy.get('will_split'):
+            enemy['will_split'] = True
+            EnemyFactory.interrupt(enemy, 'Split')
         return lost
 
     @staticmethod
-    def damage_all(enemies, damage):
+    def settle_enemies(enemies):
+        """Grant block that enemies earned while a card or effect was resolving."""
+        for e in enemies:
+            if e.get('pending_block') and e['hp'] > 0:
+                e['block'] += e.pop('pending_block')
+
+    @staticmethod
+    def damage_player(state, damage):
+        """Damage from an enemy that block can absorb."""
+        blocked = min(state['block'], damage)
+        state['block'] -= blocked
+        GameLogic.lose_hp(state, damage - blocked, own_card=False)
+
+    @staticmethod
+    def card_block(state, amount):
+        """Block from a card after Dexterity and Frail."""
+        amount += state.get('dexterity', 0)
+        if state.get('frail', 0) > 0:
+            amount = int(amount * 0.75)
+        return max(0, amount)
+
+    @staticmethod
+    def damage_all(state, enemies, damage):
         for e in enemies:
             if e['hp'] > 0:
-                GameLogic.damage_enemy(e, damage)
+                GameLogic.damage_enemy(state, e, damage)
 
     @staticmethod
     def gain_block(state, enemies, amount):
@@ -205,7 +258,7 @@ class GameLogic:
         state['block'] = min(MAX_STACK, state['block'] + amount)
         living = [e for e in enemies if e['hp'] > 0]
         if state['powers'].get('random_damage_on_block') and living:  # Juggernaut
-            GameLogic.damage_enemy(random.choice(living), state['powers']['random_damage_on_block'])
+            GameLogic.damage_enemy(state, random.choice(living), state['powers']['random_damage_on_block'])
 
     @staticmethod
     def lose_hp(state, amount, own_card=True):
@@ -231,7 +284,7 @@ class GameLogic:
             state['hand'].append(card)
             if GameLogic.upgraded_card(card['name'], 0)['type'] in (
                     ironclad_dict.TYPE_STATUS, ironclad_dict.TYPE_CURSE):
-                GameLogic.damage_all(enemies, powers.get('damage_all_on_status_or_curse', 0))
+                GameLogic.damage_all(state, enemies, powers.get('damage_all_on_status_or_curse', 0))
                 if GameLogic.upgraded_card(card['name'], 0)['type'] == ironclad_dict.TYPE_STATUS:
                     GameLogic.draw_cards(state, enemies, powers.get('draw_on_status', 0))
 
@@ -285,6 +338,11 @@ class GameLogic:
             GameLogic.apply_enrage(enemies)
 
         GameLogic.apply_card_effects(state, enemies, data, target_idx)
+        GameLogic.settle_enemies(enemies)
+        if data['type'] == ironclad_dict.TYPE_ATTACK:
+            for e in enemies:
+                if e['hp'] > 0 and e.get('sharp_hide', 0) > 0:
+                    GameLogic.damage_player(state, e['sharp_hide'])
 
         # Rampage: this copy keeps the extra damage for the rest of combat
         played = card
@@ -346,7 +404,9 @@ class GameLogic:
             exhausted = [state['hand'].pop(random.randrange(len(state['hand'])))]
         for c in exhausted:
             GameLogic.exhaust_card(state, enemies, c)
-            GameLogic.gain_block(state, enemies, special.get('block_per_exhaust', 0))
+            if special.get('block_per_exhaust'):
+                GameLogic.gain_block(state, enemies,
+                                     GameLogic.card_block(state, special['block_per_exhaust']))
 
         # Damage, then debuffs
         if special.get('random_target'):
@@ -354,14 +414,14 @@ class GameLogic:
             for _ in range(data['attack_num']):
                 living = [e for e in enemies if e['hp'] > 0]
                 if living:
-                    GameLogic.apply_card_monster(strength, random.choice(living), single_hit)
+                    GameLogic.apply_card_monster(state, strength, random.choice(living), single_hit)
         else:
             targets = [e for e in enemies if e['hp'] > 0] if data['target_all'] else [target]
             hp_dealt = 0
             for e in targets:
                 if e is None:
                     continue
-                hp_dealt += GameLogic.apply_card_monster(strength, e, data)
+                hp_dealt += GameLogic.apply_card_monster(state, strength, e, data)
                 if e['hp'] <= 0 and special.get('gain_max_hp_on_kill'):
                     state['max_hp'] += special['gain_max_hp_on_kill']
                     state['player_hp'] += special['gain_max_hp_on_kill']
@@ -444,10 +504,10 @@ class GameLogic:
 
     @staticmethod
     def can_upgrade(card):
-        if card['name'] not in ironclad_dict.UPGRADES:
+        data = GameLogic.upgraded_card(card['name'], 0)
+        if data['type'] in (ironclad_dict.TYPE_STATUS, ironclad_dict.TYPE_CURSE):
             return False
-        unlimited = GameLogic.upgraded_card(card['name'], 0)['special'].get('unlimited_upgrades')
-        return bool(unlimited) or not card.get('upgraded', 0)
+        return bool(data['special'].get('unlimited_upgrades')) or not card.get('upgraded', 0)
 
     @staticmethod
     def upgrade(card):
@@ -526,37 +586,47 @@ class GameLogic:
         GameLogic.draw_cards(state, enemies, owed)
 
     @staticmethod
-    def apply_card_monster(strength, monster_state, vector):
+    def apply_card_monster(state, strength, monster_state, vector):
         """Hit one enemy with a card and apply its debuffs. Returns the HP it lost."""
         special = vector.get('special', {})
         hp_lost = 0
 
         if vector['type'] == ironclad_dict.TYPE_ATTACK and vector['attack_num'] > 0:
-            # Calculate damage first, THEN apply vulnerable modifier
+            # Calculate damage first, THEN apply weak and vulnerable modifiers
             damage = max(0, vector['damage'] + strength * special.get('strength_multiplier', 1))
+            if state.get('weak', 0) > 0:
+                damage *= 0.75
             if monster_state.get('vulnerable', 0) > 0:
-                damage = int(damage * 1.5)
+                damage *= 1.5
+            damage = int(damage)
             for _ in range(vector['attack_num']):
-                hp_lost += GameLogic.damage_enemy(monster_state, damage)
+                hp_lost += GameLogic.damage_enemy(state, monster_state, damage, attack=True)
 
             # Curl: taking an attack triggers block gain (e.g. Red Louse)
             if monster_state.get('curl', 0) > 0:
                 monster_state['block'] = monster_state['curl']
                 monster_state['curl'] = 0
 
-        # Debuffs land after the damage, so a card does not benefit from its own vulnerable
-        if vector.get('vulnerable', 0) > 0:
-            monster_state['vulnerable'] = monster_state.get('vulnerable', 0) + vector['vulnerable']
-            monster_state['is_vulnerable'] = 1
-        if vector.get('weak', 0) > 0:
-            monster_state['weak'] = monster_state.get('weak', 0) + vector['weak']
-            monster_state['is_weak'] = 1
-            EnemyFactory.refresh_intent_damage(monster_state)
+        if monster_state['hp'] <= 0:
+            return hp_lost
 
+        # Debuffs land after the damage, so a card does not benefit from its own vulnerable.
+        # Each point of Artifact cancels one of them.
         strength_loss = special.get('enemy_strength_loss', 0)
-        if strength_loss:
-            monster_state['strength'] = monster_state.get('strength', 0) - strength_loss
-            EnemyFactory.refresh_intent_damage(monster_state, -strength_loss)
+        for debuff, amount in (('vulnerable', vector.get('vulnerable', 0)),
+                               ('weak', vector.get('weak', 0)),
+                               ('strength', strength_loss)):
+            if amount <= 0:
+                continue
+            if monster_state.get('artifact', 0) > 0:
+                monster_state['artifact'] -= 1
+            elif debuff == 'strength':
+                monster_state['strength'] = monster_state.get('strength', 0) - amount
+                EnemyFactory.refresh_intent_damage(monster_state, -amount)
+            else:
+                monster_state[debuff] = monster_state.get(debuff, 0) + amount
+                monster_state['is_' + debuff] = 1
+                EnemyFactory.refresh_intent_damage(monster_state)
 
         return hp_lost
 
@@ -582,65 +652,111 @@ class GameLogic:
 
     @staticmethod
     def monster_action(enemies, player_state):
-        # Vulnerable applied by an enemy this turn must not tick down until next turn
-        was_vulnerable = player_state.get('vulnerable', 0) > 0
+        """Every living enemy carries out its intent, in order."""
+        # Debuffs an enemy applies this turn must not tick down until next turn
+        ticking = [d for d in ('vulnerable', 'weak', 'frail') if player_state.get(d, 0) > 0]
 
+        # Block from last turn expires now; block gained below lasts through the player's turn
         for e in enemies:
-            r_flag = e.get('ritual')
+            if e['hp'] > 0:
+                e['block'] = 0
+
+        for e in list(enemies):  # slimes that appear mid-turn do not act
             if e['hp'] <= 0:
                 continue
+            if player_state['player_hp'] <= 0:
+                break
+            e['acting'] = True
+            GameLogic.enemy_turn(e, enemies, player_state)
+            e['acting'] = False
+        GameLogic.settle_enemies(enemies)
 
-            # Block from last turn expires now; block gained below lasts through the player's turn
-            e['block'] = 0
-
-            if e['intent'] == 'ATTACK':
-                hit_damage = e['intentDamage']
-                if player_state.get('vulnerable', 0) > 0:
-                    hit_damage = int(hit_damage * 1.5)
-                for _ in range(e['intentHits']):
-                    blocked = min(player_state['block'], hit_damage)
-                    player_state['block'] -= blocked
-                    GameLogic.lose_hp(player_state, hit_damage - blocked, own_card=False)
-                    # Flame Barrier
-                    GameLogic.damage_enemy(e, player_state['this_turn'].get('damage_when_attacked', 0))
-                    if e['hp'] <= 0:
-                        break
-                if e['hp'] <= 0:
-                    continue
-
-                if e.get('applies_vulnerable', 0) > 0:
-                    player_state['vulnerable'] = player_state.get('vulnerable', 0) + e['applies_vulnerable']
-
-            elif e['intent'] == 'OTHER':
-                if e.get('strength_gain', 0) > 0:
-                    e['strength'] = e.get('strength', 0) + e['strength_gain']
-                if e.get('ritual_gain', 0) > 0:
-                    e['ritual'] += e['ritual_gain']
-                if e.get('enrage_gain', 0) > 0:
-                    e['enrage'] = e.get('enrage', 0) + e['enrage_gain']
-
-            e['block'] += e.get('block_gain', 0)
-
-            # Ritual applies every turn regardless of intent
-            if e.get('ritual', 0) > 0 and r_flag:
-                e['strength'] = e.get('strength', 0) + e['ritual']
-
-            if e.get('vulnerable', 0) > 0:
-                e['vulnerable'] -= 1
-                e['is_vulnerable'] = 1 if e['vulnerable'] > 0 else 0
-            if e.get('weak', 0) > 0:
-                e['weak'] -= 1
-                e['is_weak'] = 1 if e['weak'] > 0 else 0
-
-        if was_vulnerable:
-            player_state['vulnerable'] -= 1
+        for debuff in ticking:
+            player_state[debuff] -= 1
 
         return player_state
+
+    @staticmethod
+    def enemy_turn(e, enemies, player_state):
+        had_ritual = e.get('ritual', 0) > 0
+
+        if e['intent'] == 'ATTACK':
+            hit_damage = e['intentDamage']
+            if player_state.get('vulnerable', 0) > 0:
+                hit_damage = int(hit_damage * 1.5)
+            for _ in range(e['intentHits']):
+                GameLogic.damage_player(player_state, hit_damage)
+                # Flame Barrier
+                GameLogic.damage_enemy(player_state, e, player_state['this_turn'].get('damage_when_attacked', 0))
+                if e['hp'] <= 0:
+                    return
+
+        # Effects on the player
+        for debuff in ('vulnerable', 'weak', 'frail', 'entangled'):
+            player_state[debuff] += e.get('applies_' + debuff, 0)
+        player_state['strength'] -= e.get('lowers_strength', 0)
+        player_state['dexterity'] -= e.get('lowers_dexterity', 0)
+        if e.get('upgrades_burns'):
+            e['burns_upgraded'] = True
+            for pile in ('hand', 'draw_pile', 'discard_pile', 'exhaust_pile'):
+                player_state[pile] = [{**c, 'upgraded': 1} if c['name'] == 'Burn' else c
+                                      for c in player_state[pile]]
+        for effect, card in (('adds_slimed', {'name': 'Slimed'}), ('adds_dazed', {'name': 'Dazed'}),
+                             ('adds_burn', {'name': 'Burn', 'upgraded': 1} if e.get('burns_upgraded')
+                              else {'name': 'Burn'})):
+            player_state['discard_pile'].extend(dict(card) for _ in range(e.get(effect, 0)))
+
+        # Effects on the enemy itself
+        if e.get('escapes'):
+            e['hp'] = 0
+            e['escaped'] = True
+            return
+        if e.get('splits'):
+            GameLogic.split_enemy(e, enemies)
+            return
+        if e['name'] == 'Hexaghost' and e['history'][-1] == 'Activate':
+            e['divider_damage'] = player_state['player_hp'] // 12 + 1
+        e['strength'] += e.get('strength_gain', 0)
+        e['ritual'] += e.get('ritual_gain', 0)
+        e['enrage'] += e.get('enrage_gain', 0)
+        e['sharp_hide'] = e.get('sharp_hide', 0) + e.get('sharp_hide_gain', 0)
+        if e.get('ends_defensive_mode'):
+            e['sharp_hide'] = 0
+            e['mode_shift'] = e['mode_shift_next']
+            e['mode_shift_next'] += 10
+        e['block'] += e.get('block_gain', 0) + e.get('metallicize', 0)
+        if e.get('ally_block'):
+            allies = [a for a in enemies if a['hp'] > 0 and a is not e]
+            random.choice(allies or [e])['block'] += e['ally_block']
+        e['alone'] = not any(a['hp'] > 0 and a is not e for a in enemies)
+
+        # Ritual starts working the turn after it is gained
+        if had_ritual:
+            e['strength'] += e['ritual']
+
+        for debuff in ('vulnerable', 'weak'):
+            if e.get(debuff, 0) > 0:
+                e[debuff] -= 1
+                e['is_' + debuff] = 1 if e[debuff] > 0 else 0
+
+    @staticmethod
+    def split_enemy(e, enemies):
+        """Replace a slime with two smaller ones that each have its current HP."""
+        first, second = [EnemyFactory.create(name, hp=e['hp']) for name in e['split_into']]
+        first['new'] = second['new'] = True
+        enemies[next(i for i, x in enumerate(enemies) if x is e)] = first
+        empty = [i for i, x in enumerate(enemies) if x['hp'] <= 0]
+        if empty:
+            enemies[empty[0]] = second
+        else:
+            enemies.append(second)
 
     @staticmethod
     def is_card_playable(card, state, ignore_cost=False):
         data = GameLogic.resolve_card(card, state)
         if data['special'].get('unplayable'):
+            return False
+        if data['type'] == ironclad_dict.TYPE_ATTACK and state.get('entangled', 0) > 0:
             return False
         if data['special'].get('requires_all_attacks'):
             if any(GameLogic.upgraded_card(c['name'], 0)['type'] != ironclad_dict.TYPE_ATTACK
@@ -675,26 +791,65 @@ class GameLogic:
     @staticmethod
     def encode_enemy(enemy):
         """Encode a single enemy into a fixed-size feature vector."""
-        if enemy.get('hp', 0) <= 0:
-            return [0.0] * 16  # dead enemy — all zeros
-
-        return [
+        alive = enemy.get('hp', 0) > 0
+        features = [
             enemy.get('hp', 0) / (enemy.get('max_hp', 40) + 1),
+            enemy.get('hp', 0) / 100,
             enemy.get('max_hp', 40) / 100,
             enemy.get('strength', 0) / 10,
             enemy.get('intentDamage', 0) / 15,
+            enemy.get('intentHits', 0),
+            enemy.get('intentDamage', 0) * enemy.get('intentHits', 0) / 30,
+            1.0 if enemy.get('intent') == 'ATTACK' else 0.0,
+            enemy.get('block', 0) / 10,
+            # Statuses
             enemy.get('vulnerable', 0) / 5,
-            enemy.get('intentHits', 0) / 1,
             enemy.get('is_vulnerable', 0),
             enemy.get('weak', 0) / 5,
             enemy.get('is_weak', 0),
-            1.0 if enemy.get('intent') == 'ATTACK' else 0.0,
-            enemy.get('block_gain', 0) / 10,
-            enemy.get('strength_gain', 0) / 5,
-            enemy.get('block', 0) / 10,
-            enemy.get('ritual_gain', 0) / 3,
             enemy.get('ritual', 0) / 3,
             enemy.get('curl', 0) / 4,
+            enemy.get('enrage', 0) / 2,
+            enemy.get('angry', 0),
+            enemy.get('spore_cloud', 0) / 2,
+            enemy.get('artifact', 0),
+            enemy.get('metallicize', 0) / 8,
+            enemy.get('asleep', 0),
+            enemy.get('mode_shift', 0) / 30,
+            enemy.get('sharp_hide', 0) / 3,
+            1.0 if enemy.get('split_into') else 0.0,
+            len(enemy.get('history', [])) / 10,
+            # Other things its intent will do
+            enemy.get('block_gain', 0) / 10,
+            enemy.get('strength_gain', 0) / 5,
+            enemy.get('ritual_gain', 0) / 3,
+            enemy.get('enrage_gain', 0) / 2,
+            enemy.get('ally_block', 0) / 10,
+            enemy.get('applies_vulnerable', 0) / 2,
+            enemy.get('applies_weak', 0) / 2,
+            enemy.get('applies_frail', 0) / 2,
+            enemy.get('applies_entangled', 0),
+            enemy.get('lowers_strength', 0),
+            (enemy.get('adds_slimed', 0) + enemy.get('adds_dazed', 0) + enemy.get('adds_burn', 0)) / 3,
+            enemy.get('splits', 0),
+            enemy.get('escapes', 0),
+        ] + [float(enemy.get('name') == name) for name in ENEMY_NAMES]
+        return features if alive else [0.0] * len(features)
+
+    @staticmethod
+    def encode_pile(pile):
+        """Summary of a pile the player cannot see the order of."""
+        cards = [GameLogic.upgraded_card(c['name'], int(c.get('upgraded', 0))) for c in pile]
+        count = max(1, len(cards))
+        return [
+            len(cards) / 20,
+            sum(c['type'] == ironclad_dict.TYPE_ATTACK for c in cards) / count,
+            sum(c['type'] == ironclad_dict.TYPE_SKILL for c in cards) / count,
+            sum(c['type'] == ironclad_dict.TYPE_POWER for c in cards) / count,
+            sum(c['type'] == ironclad_dict.TYPE_STATUS for c in cards) / count,
+            sum(c['damage'] * c['attack_num'] for c in cards) / count / 10,
+            sum(c['block'] for c in cards) / count / 10,
+            sum(c['vulnerable'] for c in cards) / count,
         ]
 
     @staticmethod
@@ -711,6 +866,13 @@ class GameLogic:
             player_state.get('strength', 0) / 10,
             player_state.get('temp_strength', 0) / 10,
             player_state.get('vulnerable', 0) / 5,
+            player_state.get('weak', 0) / 5,
+            player_state.get('frail', 0) / 5,
+            player_state.get('dexterity', 0) / 5,
+            player_state.get('entangled', 0),
+            *GameLogic.encode_pile(player_state.get('draw_pile', [])),
+            *GameLogic.encode_pile(player_state.get('discard_pile', [])),
+            len(player_state.get('exhaust_pile', [])) / 20,
         ] + [powers.get(effect, 0) / 3 for effect in POWER_EFFECTS
         ] + [this_turn.get(effect, 0) / 3 for effect in TURN_EFFECTS
         ] + [float(choosing == effect) for effect in CHOICE_PILES]
@@ -913,10 +1075,18 @@ class GameLogic:
         total_damage_dealt = 0
         enemy_killed = False
         for eb, ea in zip(enemies_before, enemies_after):
+            if ea.get('escaped'):
+                continue  # a fleeing Looter is not a kill
             hp_before = eb['hp']
             hp_after = ea['hp']
             damage = max(0, hp_before - hp_after)
-            total_damage_dealt += damage
+            # Damage is worth more on an enemy that is close to dying
+            weight = DAMAGE_REWARD
+            if hp_before <= 20:
+                weight += 3.0
+            if hp_before <= 10:
+                weight += 3.0
+            total_damage_dealt += damage * weight
 
             if hp_before > 0 and hp_after <= 0:
                 enemy_killed = True
@@ -926,18 +1096,13 @@ class GameLogic:
         live_enemies_before = [e for e in enemies_before if e['hp'] > 0]
         any_attacking = any(e.get('intent') == 'ATTACK' for e in live_enemies_before)
         all_buffing = all(e.get('intent') == 'OTHER' for e in live_enemies_before) and len(live_enemies_before) > 0
-        any_killable = any(e['hp'] <= 10 for e in live_enemies_before)
-        any_low = any(e['hp'] <= 20 for e in live_enemies_before)
+        all_killable = all(e['hp'] <= 10 for e in live_enemies_before)
 
-        # Scale damage reward
-        if any_low:
-            DAMAGE_REWARD += 3.0
-        if any_killable:
-            DAMAGE_REWARD += 3.0
+        damage_multiplier = 1.0
         if all_buffing:
-            DAMAGE_REWARD *= 3.0
+            damage_multiplier = 3.0
 
-        reward += total_damage_dealt * DAMAGE_REWARD
+        reward += total_damage_dealt * damage_multiplier
 
         # Debuffs are scored on every enemy the card hit and left alive
         if card_data and card_data.get('target_all', 0) == 1:
@@ -986,7 +1151,7 @@ class GameLogic:
             is_block_card = (card_data.get('block', 0) > 0 or special.get('block_multiplier')
                              or special.get('block_per_exhaust'))
             pure_block = is_block_card and card_data.get('damage', 0) == 0
-            if any_killable:
+            if all_killable:
                 if pure_block:
                     reward -= WASTED_BLOCK_PENALTY * 3.0
             elif any_attacking:
@@ -1006,10 +1171,12 @@ class GameLogic:
 
         # End turn penalties
         if action == end_turn_action:
+            # Capped so boss-sized HP totals do not drown out everything else
+            total_hp = sum(e['hp'] for e in enemies_before if e['hp'] > 0)
+            reward -= min(total_hp, 100) * ENEMY_SURVIVED_TURN_PENALTY
             for e in enemies_before:
                 if e['hp'] <= 0:
                     continue
-                reward -= e['hp'] * ENEMY_SURVIVED_TURN_PENALTY
                 if e['hp'] <= 10:
                     reward -= e['hp'] * ENEMY_SURVIVED_TURN_PENALTY * 3.0
 
@@ -1039,12 +1206,13 @@ class GameLogic:
         # End of turn: Metallicize, then Burns in hand, then Combust
         GameLogic.gain_block(state, enemies, powers.get('end_turn_block', 0))
         for card in state['hand']:
-            burn = GameLogic.upgraded_card(card['name'], 0)['special'].get('end_turn_damage_in_hand', 0)
+            burn = GameLogic.upgraded_card(card['name'], int(card.get('upgraded', 0)))['special'].get('end_turn_damage_in_hand', 0)
             blocked = min(state['block'], burn)
             state['block'] -= blocked
             GameLogic.lose_hp(state, burn - blocked)
         GameLogic.lose_hp(state, powers.get('end_turn_self_damage', 0))
-        GameLogic.damage_all(enemies, powers.get('end_turn_damage_all', 0))
+        GameLogic.damage_all(state, enemies, powers.get('end_turn_damage_all', 0))
+        GameLogic.settle_enemies(enemies)
         if GameLogic.fight_over(state, enemies):
             return
 
@@ -1064,9 +1232,11 @@ class GameLogic:
         state['strength'] -= state['temp_strength']
         state['temp_strength'] = 0
 
+        was_entangled = state['entangled']
         GameLogic.monster_action(enemies, state)
+        state['entangled'] -= was_entangled
         for enemy in enemies:
-            if enemy['hp'] > 0:
+            if enemy['hp'] > 0 and not enemy.pop('new', False):  # new slimes already have an intent
                 EnemyFactory.update_intent(enemy)
 
         # Start of the next turn

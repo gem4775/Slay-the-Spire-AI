@@ -7,7 +7,7 @@ import numpy as np
 from numpy.ma.extras import average
 import ironclad_dict
 from GameLogic import GameLogic
-from EnemyFactory import EnemyFactory
+from EnemyFactory import EnemyFactory, sample_encounter as sample_from_pool
 
 MAX_MONSTERS = 5
 CARD_LENGTH = len(GameLogic.encode_card({}))
@@ -20,17 +20,15 @@ DIMENSIONS = PLAYER_LENGTH + MAX_MONSTERS * ENEMY_FEATURES + CARD_LENGTH * 10
 # 10 card hand * # of targets + self/AoE + end turn
 ACTION_DIM = 10 * MAX_MONSTERS + 11  # = 61 for MAX_MONSTERS=5
 
-ENCOUNTERS = [
-    (29, lambda: [EnemyFactory.create_jaw_worm()]),
-    (28, lambda: [EnemyFactory.create_cultist()]),
-    (28, lambda: [EnemyFactory.create('Louse'), EnemyFactory.create('Louse')]),
-    (15, lambda: [EnemyFactory.create("Gremlin Nob")])
-]
+# How often each pool of Act 1 encounters comes up when training on single fights
+POOL_WEIGHTS = {'easy': 25, 'hard': 40, 'elite': 28, 'boss': 7}
+
+# Stops a fight that neither side can finish (e.g. endless block); it counts as a loss
+MAX_FIGHT_STEPS = 500
 
 def sample_encounter():
-    weights = [w for w, _ in ENCOUNTERS]
-    fns     = [fn for _, fn in ENCOUNTERS]
-    return random.choices(fns, weights=weights, k=1)[0]()
+    pool = random.choices(list(POOL_WEIGHTS), weights=list(POOL_WEIGHTS.values()), k=1)[0]
+    return sample_from_pool(pool)[1]
 
 def shuffle_enemies(enemies):
     """
@@ -43,7 +41,7 @@ def shuffle_enemies(enemies):
     random.shuffle(padded)
     return padded
 
-def get_early_deck():
+def get_early_deck(max_extra_cards=6):
     starter_deck = [
         {'name': 'Strike_R'}, {'name': 'Strike_R'}, {'name': 'Strike_R'},
         {'name': 'Strike_R'}, {'name': 'Strike_R'},
@@ -56,7 +54,7 @@ def get_early_deck():
         if all(effect in ironclad_dict.IMPLEMENTED_SPECIALS
                for effect in ironclad_dict.CARD_LIBRARY[key]["special"])
     ]
-    num_cards = random.randint(1, 3)
+    num_cards = random.randint(0, max_extra_cards)
     selected_keys = random.sample(eligible_keys, min(num_cards, len(eligible_keys)))
     starter_deck.extend([{'name': key} for key in selected_keys])
     return starter_deck
@@ -172,6 +170,46 @@ class DQNAgent:
         self.target_net.load_state_dict(self.policy_net.state_dict())
 
 
+def play_fight(agent, deck, enemies, player_hp, max_hp=80, learn=True):
+    """
+    Play one fight to the end. With learn=True every step is stored and trained on.
+    Returns (won, final state vector, total reward).
+    """
+    hand, draw = deal_opening_hand(deck)
+    vector = {
+        "player_hp": player_hp,
+        "max_hp": max_hp,
+        "block": 0,
+        "energy": 3,
+        "hand": hand,
+        "draw_pile": draw,
+        "discard_pile": []
+    }
+    enemies = shuffle_enemies(enemies)
+    state = GameLogic.encode_state(vector, enemies, hand)
+    total_reward = 0
+    done = False
+
+    for _ in range(MAX_FIGHT_STEPS):
+        action = agent.select_action(state, GameLogic.get_legal_actions(vector, enemies))
+        vector, enemies, reward, done = GameLogic.step(vector, enemies, action)
+        next_state = GameLogic.encode_state(vector, enemies, vector['hand'])
+        total_reward += reward
+
+        if learn:
+            action_type, _, _ = GameLogic.decode_action(action, MAX_MONSTERS)
+            agent.memory.push(state, action, reward, next_state, done,
+                              GameLogic.get_legal_actions(vector, enemies),
+                              is_aoe=(action_type == 'multi'))
+            agent.train_step()
+
+        state = next_state
+        if done:
+            break
+
+    return done and vector['player_hp'] > 0, vector, total_reward
+
+
 # 4. Training Loop
 def train(num_episodes=10000):
     agent = DQNAgent(state_dim=DIMENSIONS, action_dim=ACTION_DIM)
@@ -181,49 +219,16 @@ def train(num_episodes=10000):
     total_wins = 0
 
     for episode in range(num_episodes):
-        cards = get_early_deck()
-        hand, draw = deal_opening_hand(cards)
-        vector = {
-            "player_hp": 50,
-            "block": 0,
-            "energy": 3,
-            "hand": hand,
-            "draw_pile": draw,
-            "discard_pile": []
-        }
-
         enemies = sample_encounter()
         is_nob = any(e['name'] == 'Gremlin Nob' for e in enemies)
-        enemies = shuffle_enemies(enemies)
-
-        state = GameLogic.encode_state(vector, enemies, hand)
-
-        total_reward = 0
-        done = False
-
-        while not done:
-            legal_actions = GameLogic.get_legal_actions(vector, enemies)
-            action = agent.select_action(state, legal_actions)
-
-            next_vector, next_enemies, reward, done = GameLogic.step(vector, enemies, action)
-            next_state = GameLogic.encode_state(next_vector, next_enemies, next_vector['hand'])
-
-            action_type, _, _ = GameLogic.decode_action(action, MAX_MONSTERS)
-            next_legal_actions = GameLogic.get_legal_actions(next_vector, next_enemies)
-            agent.memory.push(state, action, reward, next_state, done, next_legal_actions,
-                              is_aoe=(action_type == 'multi'))
-            agent.train_step()
-
-            state = next_state
-            vector = next_vector
-            enemies = next_enemies
-            total_reward += reward
+        # Fights in a run start at any HP, not just full
+        won, _, total_reward = play_fight(agent, get_early_deck(), enemies,
+                                          player_hp=random.randint(30, 80))
 
         # Update epsilon
         agent.epsilon = max(agent.epsilon_min, agent.epsilon * agent.epsilon_decay)
 
         # Track results
-        won = vector['player_hp'] > 0
         if won:
             total_wins += 1
         recent_wins.append(1 if won else 0)
